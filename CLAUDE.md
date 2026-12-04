@@ -7,14 +7,15 @@ Revenue Intelligence, AI Analyst.
 - Product spec: `docs/product-specification.md`
 - Roadmap: `docs/roadmap.md`
 - Current architecture, reuse list, tech debt: `docs/architecture.md`
+- Architecture decisions (D1–D12), follow these and don't re-decide: `docs/decisions.md`
 - 1.0 baseline is tagged `v1.0-prototype`. Return to it if 2.0 work breaks something.
 
 ## Stack
 
 - `client/`: React + Vite (CSS modules, all fetches go through `src/services/api.js`)
 - `server/`: Node + Express, layered as routes → controllers → models / services
-- PostgreSQL (`db/schema.sql` today; moving to a migration tool in Week 2)
-- `services/` (planned): Python services (FastAPI likely), called by Express over HTTP
+- PostgreSQL, migrations via node-pg-migrate (D1). `db/schema.sql` is the frozen baseline.
+- `services/` (planned): Python FastAPI, called by Express over HTTP (D5, D6)
 - Ollama, used only for narration, explanations and SQL proposals
 - FHIR (Synthea) is the first data source
 
@@ -48,4 +49,4 @@ Revenue Intelligence, AI Analyst.
 - `npm run seed`: reseed synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
 - `node db/createUser.js --email ... --password ... --name ... --role owner`: create an account
 - `cd client && npm install && npm run dev`: UI on :5173, proxies `/api` to :3000
-- Tests: none yet. Adding a test runner is a Week 2 task.
+- Tests: none yet. Planned: Vitest + Supertest + real `arrear_test` Postgres; pytest for Python (D10).

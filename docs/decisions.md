@@ -1,0 +1,171 @@
+# Arrear 2.0: Architecture Decisions
+
+Decisions made at the start of Week 2. Each entry records what was decided, why, and what it
+commits us to. Background and findings: `docs/architecture.md`. If a decision changes later,
+add a new entry that supersedes the old one. Don't edit history.
+
+| # | Decision | Date |
+|---|---|---|
+| D1 | node-pg-migrate for migrations | 2026-12-04 |
+| D2 | Rename `flagged_items` → `findings` | 2026-12-04 |
+| D3 | Revenue-only columns move to `revenue_finding_details` | 2026-12-04 |
+| D4 | One `reviews` table; `audit_events` is the single timeline | 2026-12-04 |
+| D5 | FastAPI service writes clinical data directly | 2026-12-04 |
+| D6 | All sources (incl. CSV) go through a Python `SourceAdapter` | 2026-12-04 |
+| D7 | Rules are SQL with a fixed output contract | 2026-12-04 |
+| D8 | Four per-org roles; no self-approval | 2026-12-04 |
+| D9 | Fix preview/CSRF holes now, before schema work | 2026-12-04 |
+| D10 | Vitest + Supertest + real Postgres; pytest for Python | 2026-12-04 |
+| D11 | `recovery_summary` becomes a view derived from findings | 2026-12-04 |
+| D12 | Delete the duplicate screenshots zip | 2026-12-04 |
+
+---
+
+## D1: Migration tool: node-pg-migrate
+
+**Decision.** Use node-pg-migrate with SQL migrations. Migration `001_baseline` is today's
+`db/schema.sql`, unchanged. Existing databases (local, Neon) are marked as already at 001.
+
+**Why.** `CREATE TABLE IF NOT EXISTS` can't alter tables, and 2.0 adds columns to every
+existing table. node-pg-migrate uses the `pg` driver we already have, so models stay plain SQL.
+Knex would bring a second query style.
+
+**Consequences.** `db/schema.sql` is frozen after 001. Every schema change from then on is a
+new migration. Seed and test setup run migrations first.
+
+## D2: `flagged_items` → `findings`
+
+**Decision.** Rename the table with `ALTER TABLE ... RENAME` (keeps data). Add `module`
+(`revenue` | `care_gap`), `organization_id`, `dataset_id`, and `rule_version_id`
+(FK → `rule_versions.id`). Child tables' `flagged_item_id` columns become `finding_id`.
+
+**Why.** The table will hold care gaps as well as revenue opportunities. The AI Analyst gets
+table names as schema context, and clear names produce better SQL. The rename is cheapest now,
+while about three server files reference it.
+
+**Consequences.** API/UI may keep the "Flagged items" label for the revenue worklist.
+`rule_version_id` replaces the int `rule_version` and the text `rule_set_version`.
+
+## D3: Revenue-only columns → `revenue_finding_details`
+
+**Decision.** The HCC/RAF/coding/value-estimate columns move to a 1:1 table keyed by
+`finding_id`.
+
+**Why.** Typed columns can be constrained (CHECK) and allowlisted column-by-column for the AI
+Analyst. A JSONB blob can't. Leaving them on `findings` would give every care-gap row about 14
+NULL columns.
+
+**Consequences.** Care-gap-specific details, if needed later, get their own 1:1 table.
+
+## D4: Unified reviews; single audit timeline
+
+**Decision.**
+- One `reviews` table replaces `rule_reviews` and `review_log`. It has nullable `rule_id`
+  and `finding_id` FKs with `CHECK (num_nonnulls(rule_id, finding_id) = 1)`, plus
+  `reviewer_user_id` and `organization_id`.
+- `audit_events` becomes the single append-only log for everything (logins, imports, rule
+  edits, reviews, AI queries): `entity_type`, `entity_id`, `actor_user_id`,
+  `organization_id`, `event_type`, `details`. `flagged_item_id NOT NULL` goes away.
+- Every review writes its audit event **in the same transaction**. The timeline UI reads
+  only `audit_events`.
+- `internal_notes` stays separate (discussion, not decisions).
+
+**Why.** Real FKs on `reviews` let the database guarantee a review points at something that
+exists. Audit rows must outlive what they describe, so `audit_events` deliberately uses
+generic references without FKs. The two existing timeline merges (JS in `flaggedItem.getById`,
+SQL in `getGlobalAuditLog`) collapse into one query.
+
+**Consequences.** Append-only is enforced by the app having no UPDATE/DELETE path. A later
+hardening step can revoke UPDATE/DELETE on `audit_events` from the app role.
+
+## D5: Python ↔ Express: FastAPI; Python writes clinical data
+
+**Decision.** Python services run as FastAPI, called by Express over HTTP. For ingestion:
+1. Express checks permissions and creates the `import_jobs` row.
+2. Express calls Python with `import_job_id`, `dataset_id`, `organization_id`.
+3. Python parses, validates and writes normalized rows **in one transaction**, using an
+   ingest-only DB role (INSERT on clinical tables only), and returns counts and errors.
+4. Express updates the job and writes the audit event.
+
+The Python service accepts only requests carrying a shared-secret header from Express and
+never decides permissions itself.
+
+**Why.** Ingestion is bulk work: a few hundred Synthea patients means tens of thousands of
+observations. Python can batch the inserts, and the FHIR-to-table mapping lives in one
+language. The AI Analyst needs a Python DB connection anyway (read-only role).
+
+**Consequences.** Two DB roles beyond the app role: `arrear_ingest` and `arrear_readonly`.
+On Render's free tier the Python service is a second public web service protected by the
+shared secret (private services aren't free).
+
+## D6: Source adapters, CSV included, live in Python
+
+**Decision.** Every source implements one Python `SourceAdapter` that yields normalized
+records plus validation issues: Synthea FHIR first, CSV second, Clarity/FHIR API someday.
+Dedup, the quality report and inserts are shared code after the adapter. Express only accepts
+uploads (type and size limits) and hands the file to Python.
+
+**Why.** One validation and quality-report pipeline instead of one per language. A Clarity
+adapter can be added later without touching the normalized layer.
+
+## D7: Rules are SQL with a fixed output contract
+
+**Decision.** Care-gap and revenue rules are SQL that must return, per row: `patient_id`,
+evidence references (source table + id), and the applicable period. Rules may read only
+allowlisted normalized tables, and run under the read-only role with a statement timeout.
+A rule runner, not the rule, writes `findings` and evidence links, inside a transaction,
+stamping `rule_version_id`.
+
+**Why.** It reuses the 1.0 editor → preview → review → immutable version flow, which is the
+product's differentiator. The SQL sandbox (parser, allowlist, read-only role, timeout) is
+needed for the AI Analyst anyway, so it's built once.
+
+**Consequences.** Every rule ships with fixture tests: load tiny synthetic patients, run,
+assert exactly who is flagged and which evidence is linked. Rules can no longer read app
+tables (`findings`, `users`, ...), so the circular 1.0 seed rules get rewritten.
+
+## D8: Roles: owner / analyst / reviewer / viewer, per organization
+
+**Decision.** Roles live on `organization_memberships.role`, not `users.role`. Backend
+middleware checks role **and** organization on every route. Nobody can approve a rule they
+authored (separation of duties).
+
+**Why.** Adding roles later means re-auditing every route. Today it's a CHECK constraint and
+middleware arrays. The README already promises a second reviewer, and now the code enforces it.
+
+## D9: Fix preview and CSRF holes now
+
+**Decision.** Before the 2.0 schema work, ship small, tested PRs that:
+- add a statement timeout to rule preview;
+- run preview under a read-only role that can't see auth tables (`users`,
+  `login_attempts`, `session`);
+- require a custom request header on every state-changing route (CSRF).
+
+**Why.** The demo is publicly deployed, and any logged-in account can currently read password
+hashes through preview. These fixes are also a first, small version of the D7 sandbox.
+
+**Consequences.** DB roles are created out-of-band (passwords never committed). Grants go in
+migrations.
+
+## D10: Testing: Vitest + Supertest + real Postgres; pytest
+
+**Decision.** Vitest for server and client, Supertest for API routes, and a dedicated
+`arrear_test` database migrated fresh. No DB mocks for anything that runs SQL. pytest for
+Python services. GitHub Actions runs both, with a Postgres service container.
+
+**Why.** Rules, ingestion and permissions are all SQL-shaped, and mocking the database would
+test nothing that matters. The client already uses Vite, so Vitest shares its config.
+
+## D11: `recovery_summary` → derived view
+
+**Decision.** Replace the seeded table with a view computed from `findings` +
+`revenue_finding_details` + `reviews`. The UI labels figures as **estimated** until a
+confirmed-amount field exists.
+
+**Why.** Spec C3: never present hypothetical recovered revenue as actual revenue. Today's
+numbers don't trace to any finding.
+
+## D12: Remove `Healthcare revenue recovery tool.zip`
+
+**Decision.** Delete it. It contains exactly the four PNGs already in `export/`, and it stays
+available in git history and the `v1.0-prototype` tag.

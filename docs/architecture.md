@@ -256,6 +256,8 @@ TLS verification stays on. `.env` is gitignored. Comments explain *why*, not *wh
 
 ## 7. Open questions for Week 2
 
+> **Resolved 2026-12-04.** All of these are decided in `docs/decisions.md` (D1–D12). Kept here for context.
+
 1. **`flagged_items` → `findings`:** rename the table (cleaner 2.0 vocabulary, but touches every query and the UI) or keep `flagged_items` and add `module`, `organization_id`, `rule_version_id` (smaller diff)? Recommendation: rename in one migration while the codebase is small.
 2. **Reviews:** merge `rule_reviews` and `review_log` into one `reviews` table with `entity_type`, or keep two tables with a shared shape? And should notes stay separate from reviews?
 3. **Audit log:** make `audit_events` the single append-only log for everything (logins, imports, rule edits, AI queries), with reviews also emitting an event?
