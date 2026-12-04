@@ -1,0 +1,51 @@
+# Arrear 2.0
+
+Healthcare intelligence platform built on the Arrear 1.0 revenue-recovery prototype.
+Four modules share one data foundation: Analytics Studio, Patient Intelligence,
+Revenue Intelligence, AI Analyst.
+
+- Product spec: `docs/product-specification.md`
+- Roadmap: `docs/roadmap.md`
+- Current architecture, reuse list, tech debt: `docs/architecture.md`
+- 1.0 baseline is tagged `v1.0-prototype`. Return to it if 2.0 work breaks something.
+
+## Stack
+
+- `client/`: React + Vite (CSS modules, all fetches go through `src/services/api.js`)
+- `server/`: Node + Express, layered as routes → controllers → models / services
+- PostgreSQL (`db/schema.sql` today; moving to a migration tool in Week 2)
+- `services/` (planned): Python services (FastAPI likely), called by Express over HTTP
+- Ollama, used only for narration, explanations and SQL proposals
+- FHIR (Synthea) is the first data source
+
+## Non-negotiables
+
+- Synthetic data only. Never add real patient data, PHI, Epic credentials, or real secrets to the repo.
+- Findings come from deterministic rules, never from the LLM.
+- Every finding stores its rule version id and links to its evidence records.
+- Enforce permissions in the backend. Hiding a button in the UI is not access control.
+- Every new table carries `organization_id`, and queries are scoped by it.
+- No claim submission. No writes to source clinical data.
+- Extend existing tables (`flagged_items`, `rule_reviews`, `review_log`, `audit_events`, ...)
+  before creating new ones. Do not duplicate a concept.
+- AI Analyst SQL runs under a read-only DB role, with table/column allowlists, a parser
+  (SQLGlot), statement timeouts and row limits. Keyword filtering is not a security mechanism.
+- Audit logs are append-only. Actors are recorded from the session (`req.user`), never from the request body.
+
+## Working rules
+
+- Plan before coding. Show the plan and wait for approval before changing code.
+- Read the relevant `docs/` file before changing a module.
+- One feature per branch (`feature/...`, `docs/...`, `fix/...`). Keep changes small.
+- Write tests with every feature, especially rules, ingestion and SQL validation.
+- When there's a real trade-off, explain it and say why one option is better.
+  The project owner is learning, so explain the reasoning, not only the result.
+- Never commit `.env`. Never weaken a security check to get a feature working.
+
+## Commands
+
+- `npm install && npm start`: API on :3000 (needs `.env`; see `.env.example`)
+- `npm run seed`: reseed synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
+- `node db/createUser.js --email ... --password ... --name ... --role owner`: create an account
+- `cd client && npm install && npm run dev`: UI on :5173, proxies `/api` to :3000
+- Tests: none yet. Adding a test runner is a Week 2 task.
