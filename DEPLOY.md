@@ -179,7 +179,7 @@ first request to take up to ~1 minute (see below).
 
 Confirmed by direct testing, not just code review, before this was written:
 
-- **CORS** is configured in `server.js` via the `cors` package, enabled only
+- **CORS** is configured in `server/app.js` via the `cors` package, enabled only
   when `ALLOWED_ORIGIN` is set, allowing exactly that one origin with
   `credentials: true` — never a wildcard, since this API sits behind
   cookie-based sessions. Tested locally: a simulated request from the
@@ -196,7 +196,7 @@ Confirmed by direct testing, not just code review, before this was written:
   and express-session **silently refuses to ever send the session cookie**
   — login looks like it succeeds (200 response, correct user JSON) but no
   session is actually established, so the user is logged out again
-  immediately. `app.set('trust proxy', 1)` in `server.js` fixes this; it was
+  immediately. `app.set('trust proxy', 1)` in `server/app.js` fixes this; it was
   verified locally by simulating Render's `X-Forwarded-Proto: https` header
   and confirming the `Set-Cookie` header appears with `Secure; SameSite=None`
   — and confirming it's correctly absent without that header, i.e. this

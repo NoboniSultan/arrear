@@ -45,8 +45,9 @@ Revenue Intelligence, AI Analyst.
 
 ## Commands
 
-- `npm install && npm start`: API on :3000 (needs `.env`; see `.env.example`)
+- `npm install && npm start`: API on :3000 (`server/server.js` listens; the app is built in `server/app.js`) (needs `.env`; see `.env.example`)
 - `npm run seed`: reseed synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
 - `node db/createUser.js --email ... --password ... --name ... --role owner`: create an account
 - `cd client && npm install && npm run dev`: UI on :5173, proxies `/api` to :3000
-- Tests: none yet. Planned: Vitest + Supertest + real `arrear_test` Postgres; pytest for Python (D10).
+- `npm test`: server tests (Vitest + Supertest) against a real `arrear_test` DB, rebuilt each run.
+  Never mock the DB. Helpers live in `test/helpers/`. CI runs the same suite on every PR.

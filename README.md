@@ -57,7 +57,8 @@ server/
   routes/       Express route definitions
   services/     Ollama integration, SQL validation, rule-preview execution, password hashing
   middleware/   requireAuth, requireRole, login rate limiting
-  server.js     entry point
+  app.js        builds the Express app (imported by tests)
+  server.js     entry point (listens)
 
 client/
   src/components/  layout shell, reusable UI primitives, and domain-specific components
