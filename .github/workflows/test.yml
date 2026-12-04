@@ -1,0 +1,41 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: arrear
+          POSTGRES_PASSWORD: arrear # throwaway CI-only credential
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arrear"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    # The test setup builds arrear_test from these; DATABASE_URL is never used.
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USER: arrear
+      DB_PASSWORD: arrear
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
