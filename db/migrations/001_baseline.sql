@@ -1,3 +1,13 @@
+-- Migration 001: baseline
+--
+-- This is the Arrear 1.0 schema (formerly db/schema.sql), unchanged. Every
+-- statement uses IF NOT EXISTS, so running it against a database that
+-- already has these tables (local arrear_dev, the hosted Neon demo) changes
+-- nothing and simply records 001 as applied. All later schema changes are
+-- new numbered files in this folder; never edit this one.
+
+-- Up Migration
+
 -- Arrear database schema
 --
 -- This backs Arrear's own application database. It is completely separate
@@ -220,3 +230,14 @@ CREATE INDEX IF NOT EXISTS idx_rule_versions_rule_id ON rule_versions(rule_id);
 CREATE INDEX IF NOT EXISTS idx_rule_reviews_rule_id ON rule_reviews(rule_id);
 CREATE INDEX IF NOT EXISTS idx_recovery_summary_program_id ON recovery_summary(program_id);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_email_attempted_at ON login_attempts(email, attempted_at);
+
+-- Down Migration
+
+-- Rolling back the baseline would drop every table and all data in it, so
+-- it is refused on purpose. To start over locally, drop and recreate the
+-- database instead.
+DO $$
+BEGIN
+  RAISE EXCEPTION 'Refusing to roll back 001_baseline: it would drop every Arrear table.';
+END
+$$;

@@ -33,6 +33,12 @@ Knex would bring a second query style.
 **Consequences.** `db/schema.sql` is frozen after 001. Every schema change from then on is a
 new migration. Seed and test setup run migrations first.
 
+**Implemented 2026-12-05 (PR #4).** `schema.sql` was moved (not copied) to
+`db/migrations/001_baseline.sql`, so there is one source of truth. Because every statement
+uses `IF NOT EXISTS`, existing databases adopt 001 by simply running it; `--fake` isn't
+needed. The baseline's Down section refuses to run. Render applies migrations in its start
+command. Files are numbered (`002_...`), not timestamped.
+
 ## D2: `flagged_items` → `findings`
 
 **Decision.** Rename the table with `ALTER TABLE ... RENAME` (keeps data). Add `module`

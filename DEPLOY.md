@@ -84,13 +84,18 @@ deliberately does not provision a Render Postgres instance for this reason.
    ```
    This whole string is your `DATABASE_URL` — keep it somewhere private,
    it's a credential.
-4. From your local machine, load the schema and then the synthetic seed
-   data against this Neon database (both `db/schema.sql` and `db/seed.js`
-   already support this — see `server/config/db.js`):
+4. From your local machine, create the schema and then load the synthetic
+   seed data into this Neon database (both read `DATABASE_URL`; see
+   `server/config/dbConnection.js`):
    ```bash
-   psql "<paste your Neon connection string>" -f db/schema.sql
+   DATABASE_URL="<paste your Neon connection string>" npm run migrate:up
    DATABASE_URL="<paste your Neon connection string>" node db/seed.js
    ```
+   After this first time you don't need to migrate by hand: Render's start
+   command (`npm run migrate:up && npm start`, see `render.yaml`) applies any
+   new migrations on every deploy. A database created before migrations
+   existed is adopted automatically: migration 001 only creates what's
+   missing and then records itself as applied.
 5. Create your login account on this database too (accounts are per-database
    — the one you created locally doesn't carry over):
    ```bash
