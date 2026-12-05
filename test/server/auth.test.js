@@ -145,3 +145,10 @@ describe('session lifecycle', () => {
     expect(sid(first)).not.toEqual(sid(second));
   });
 });
+
+describe('test helpers', () => {
+  it('resetDb keeps the migrations record', async () => {
+    const { rows } = await pool.query('SELECT name FROM pgmigrations');
+    expect(rows.map((r) => r.name)).toContain('001_baseline');
+  });
+});

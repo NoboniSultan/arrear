@@ -11,20 +11,23 @@ const app = require('../../server/app');
 const pool = require('../../server/config/db');
 const { hashPassword } = require('../../server/services/authService');
 const { assertTestDatabaseName } = require('./testDb.cjs');
+const { MIGRATIONS_TABLE } = require('../../db/migrate');
 
 const DEFAULT_PASSWORD = 'correct-horse-battery-staple';
 
 let userCounter = 0;
 
-// Empties every table (including users and sessions) and restarts ids.
-// Checks the connected database name first, so this can never run against
-// a non-test database.
+// Empties every app table (including users and sessions) and restarts ids.
+// Keeps the migrations table, so the database still knows which migrations
+// it has. Checks the connected database name first, so this can never run
+// against a non-test database.
 async function resetDb() {
   const { rows: dbRows } = await pool.query('SELECT current_database() AS name');
   assertTestDatabaseName(dbRows[0].name);
 
   const { rows } = await pool.query(
-    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> $1",
+    [MIGRATIONS_TABLE]
   );
   if (rows.length === 0) return;
   const tables = rows.map((r) => `"${r.tablename}"`).join(', ');

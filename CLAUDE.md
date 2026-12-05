@@ -14,7 +14,7 @@ Revenue Intelligence, AI Analyst.
 
 - `client/`: React + Vite (CSS modules, all fetches go through `src/services/api.js`)
 - `server/`: Node + Express, layered as routes → controllers → models / services
-- PostgreSQL, migrations via node-pg-migrate (D1). `db/schema.sql` is the frozen baseline.
+- PostgreSQL, migrations via node-pg-migrate (D1) in `db/migrations/`. `001_baseline` is the 1.0 schema.
 - `services/` (planned): Python FastAPI, called by Express over HTTP (D5, D6)
 - Ollama, used only for narration, explanations and SQL proposals
 - FHIR (Synthea) is the first data source
@@ -46,7 +46,9 @@ Revenue Intelligence, AI Analyst.
 ## Commands
 
 - `npm install && npm start`: API on :3000 (`server/server.js` listens; the app is built in `server/app.js`) (needs `.env`; see `.env.example`)
-- `npm run seed`: reseed synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
+- `npm run migrate:up` / `migrate:down` / `migrate:create -- name`: schema changes are always new
+  migration files with a working Down section. Never edit an applied migration.
+- `npm run seed`: runs migrations, then reseeds synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
 - `node db/createUser.js --email ... --password ... --name ... --role owner`: create an account
 - `cd client && npm install && npm run dev`: UI on :5173, proxies `/api` to :3000
 - `npm test`: server tests (Vitest + Supertest) against a real `arrear_test` DB, rebuilt each run.
