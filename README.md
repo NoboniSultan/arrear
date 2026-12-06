@@ -70,7 +70,8 @@ client/
   src/utils/       formatters and shared helpers
 
 db/
-  schema.sql      CREATE TABLE statements
+  migrations/     numbered SQL migrations (001_baseline = the 1.0 schema)
+  migrate.js      runs migrations with the app's DB settings
   seed.js         synthetic app dataset for local dev/testing
   createUser.js   the only way to create a login — see "Getting started" below
 ```
@@ -90,8 +91,12 @@ cd client && npm install && cd ..
 createdb arrear_dev
 cp .env.example .env          # backend config; edit with your local Postgres credentials
 cp client/.env.example client/.env
-psql -d arrear_dev -f db/schema.sql
+npm run migrate:up            # creates/updates every table; safe to re-run
 ```
+
+Schema changes are always new files in `db/migrations/`. Create one with
+`npm run migrate:create -- short-name`, fill in its Up and Down sections, and
+run `npm run migrate:up`. Never edit a migration that has already been applied.
 
 ### 3. Seed synthetic data
 

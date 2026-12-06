@@ -11,7 +11,13 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: npm start
+    # Applies any pending database migrations before the app starts. The
+    # free tier has no pre-deploy hook, and this guarantees the code never
+    # runs against an older schema: if a migration fails, the app doesn't
+    # start. When nothing is pending it's a ~1s no-op. If this service was
+    # created in the Render dashboard rather than from this Blueprint, set
+    # the same start command there.
+    startCommand: npm run migrate:up && npm start
     healthCheckPath: /api/health
     envVars:
       # Neon connection string — see DEPLOY.md Part 2 for how to get this.
