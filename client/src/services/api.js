@@ -25,7 +25,11 @@ async function request(path, options = {}) {
     } catch {
       // response wasn't JSON; fall back to the generic message
     }
-    throw new Error(message);
+    const error = new Error(message);
+    // Lets callers tell "your request was rejected" (4xx) apart from
+    // "the server couldn't do it right now" (5xx).
+    error.status = res.status;
+    throw error;
   }
 
   if (res.status === 204) return null;
