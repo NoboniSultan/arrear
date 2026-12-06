@@ -1,0 +1,334 @@
+// Tests for server/services/sqlSandbox.js, called directly (not through the
+// preview route), so they also cover what the keyword validator would have
+// rejected first. Every guarantee here comes from Postgres or the sandbox
+// itself, never from isReadOnlyQuery.
+
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { Client } = require('pg');
+const { createSandbox, SandboxError } = require('../../server/services/sqlSandbox.js');
+const { getSandboxConnectionConfig, describeConnection } = require('../../server/config/dbConnection.js');
+const { ensureSandboxLogin } = require('../../db/sandboxLogin.js');
+const {
+  SANDBOX_TEST_ROLE,
+  SANDBOX_TEST_PASSWORD,
+  testDbConfig,
+  sandboxTestDbConfig,
+} = require('../helpers/testDb.cjs');
+
+let sandbox;
+let admin; // the app role (a superuser locally and in CI), for checks and setup
+
+beforeAll(async () => {
+  sandbox = createSandbox(sandboxTestDbConfig());
+  admin = new Client(testDbConfig());
+  await admin.connect();
+});
+
+afterAll(async () => {
+  await sandbox.end();
+  await admin.end();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+// Resolves to the SandboxError a run rejected with (fails the test if it resolved).
+async function rejection(promise) {
+  try {
+    await promise;
+  } catch (err) {
+    return err;
+  }
+  throw new Error('expected the query to be rejected');
+}
+
+async function programCount() {
+  const { rows } = await admin.query('SELECT count(*)::int AS n FROM programs');
+  return rows[0].n;
+}
+
+describe('sqlSandbox.run: results', () => {
+  it('returns rows as plain objects and honours rowLimit', async () => {
+    expect(await sandbox.run('SELECT g FROM generate_series(1, 10) g', { rowLimit: 3 })).toEqual([
+      { g: 1 }, { g: 2 }, { g: 3 },
+    ]);
+  });
+
+  it('formats values as JSON: numerics become numbers, dates become YYYY-MM-DD', async () => {
+    const rows = await sandbox.run("SELECT 1.50::numeric(10,2) AS n, DATE '2026-01-15' AS d, 'x' AS t, NULL AS z");
+    expect(rows).toEqual([{ n: 1.5, d: '2026-01-15', t: 'x', z: null }]);
+  });
+
+  it('rejects an empty query with 400', async () => {
+    const err = await rejection(sandbox.run('   '));
+    expect(err).toBeInstanceOf(SandboxError);
+    expect(err.status).toBe(400);
+  });
+
+  it('refuses limits that are not positive integers (they are put into SQL text)', async () => {
+    await expect(sandbox.run('SELECT 1', { timeoutMs: '1000; RESET ALL' })).rejects.toThrow(/positive integer/);
+    await expect(sandbox.run('SELECT 1', { rowLimit: 0 })).rejects.toThrow(/positive integer/);
+  });
+});
+
+describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
+  it('cannot turn off its own statement timeout', async () => {
+    const started = Date.now();
+    const err = await rejection(
+      sandbox.run("SELECT set_config('statement_timeout', '0', false), pg_sleep(2)", { timeoutMs: 500 })
+    );
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/0.5-second time limit/);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('times out a slow query whose work happens while rows are fetched', async () => {
+    const err = await rejection(sandbox.run('SELECT pg_sleep(1) FROM generate_series(1, 5)', { timeoutMs: 500 }));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/time limit/);
+  });
+
+  it('rejects multiple statements at the server', async () => {
+    const err = await rejection(sandbox.run('SELECT 1; SELECT current_user'));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/multiple commands/);
+  });
+
+  it('rejects a data-modifying CTE and changes nothing', async () => {
+    const before = await programCount();
+    const err = await rejection(sandbox.run('WITH d AS (DELETE FROM programs RETURNING *) SELECT * FROM d'));
+    expect(err.status).toBe(400);
+    expect(err.cause.code).toBe('0A000');
+    expect(await programCount()).toBe(before);
+  });
+
+  it('rejects anything but SELECT/VALUES', async () => {
+    const err = await rejection(sandbox.run("INSERT INTO programs (name, full_name) VALUES ('X', 'X')"));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/syntax error/);
+  });
+
+  it('cannot use sequences', async () => {
+    const err = await rejection(sandbox.run("SELECT nextval('rules_id_seq')"));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/permission denied/);
+  });
+
+  it('cannot write large objects: READ ONLY is load-bearing', async () => {
+    const err = await rejection(sandbox.run("SELECT lo_from_bytea(0, 'x')"));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/read-only transaction/);
+  });
+
+  it('stays read-only even without the login role\'s read-only backstop', async () => {
+    // ensureSandboxLogin also sets default_transaction_read_only on the role.
+    // Turn that off to prove run() itself opens a READ ONLY transaction.
+    await admin.query(`ALTER ROLE ${SANDBOX_TEST_ROLE} SET default_transaction_read_only = off`);
+    try {
+      const err = await rejection(sandbox.run("SELECT lo_from_bytea(0, 'x')"));
+      expect(err.message).toMatch(/read-only transaction/);
+    } finally {
+      await admin.query(`ALTER ROLE ${SANDBOX_TEST_ROLE} SET default_transaction_read_only = on`);
+    }
+  });
+
+  it('cannot change settings for later queries (each run gets a fresh connection)', async () => {
+    expect(await sandbox.run("SELECT set_config('application_name', 'tampered', false) AS a")).toEqual([{ a: 'tampered' }]);
+    expect(await sandbox.run("SELECT current_setting('application_name') AS a")).toEqual([{ a: 'arrear-sandbox' }]);
+  });
+
+  it('runs the analyst query with a pinned search_path while rows are fetched', async () => {
+    // sandbox_fetch_json pins search_path, so text resolved at run time (for
+    // example inside query_to_xml) only sees pg_catalog. Table names in the
+    // query itself are resolved earlier, when it is planned, so they still work.
+    expect(await sandbox.run("SELECT current_setting('search_path') AS sp")).toEqual([{ sp: 'pg_catalog, pg_temp' }]);
+    expect((await sandbox.run('SELECT count(*)::int AS n FROM programs')).length).toBe(1);
+  });
+
+  it('caps the result size inside Postgres', async () => {
+    const err = await rejection(sandbox.run("SELECT repeat('x', 2000) AS a FROM generate_series(1, 10)", { maxBytes: 5000 }));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/larger than/);
+  });
+
+  it('survives an error event on its connection between queries (it would crash Node otherwise)', async () => {
+    // A query can kill its own backend. If that error arrives while run() holds
+    // the connection but no query is waiting on it, pg emits 'error' on the
+    // client, and pg-pool doesn't listen on checked-out clients: without
+    // run()'s own listener that is an uncaught exception. Simulate it from a
+    // timer (as a socket event would arrive) right after the first query.
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const realConnect = sandbox.pool.connect.bind(sandbox.pool);
+    vi.spyOn(sandbox.pool, 'connect').mockImplementation(async () => {
+      const client = await realConnect();
+      const realQuery = client.query.bind(client);
+      let fired = false;
+      client.query = (...args) => {
+        const result = realQuery(...args);
+        if (!fired) {
+          fired = true;
+          result.then(() => setImmediate(() => client.emit('error', new Error('simulated backend termination'))));
+        }
+        return result;
+      };
+      return client;
+    });
+
+    await sandbox.run('SELECT 1').catch(() => {});
+
+    expect(errorLog.mock.calls.flat().join(' ')).toMatch(/simulated backend termination/);
+  });
+
+  it('closes every connection it opened', async () => {
+    await sandbox.run('SELECT 1');
+    await sandbox.run('SELECT 2');
+    let open = -1;
+    for (let i = 0; i < 20 && open !== 0; i += 1) {
+      const { rows } = await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE usename = $1', [
+        SANDBOX_TEST_ROLE,
+      ]);
+      open = rows[0].n;
+      if (open) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(open).toBe(0);
+  });
+});
+
+describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
+  it('refuses to run with the app role\'s credentials', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const appSandbox = createSandbox(testDbConfig());
+    try {
+      const err = await rejection(appSandbox.run('SELECT 1'));
+      expect(err.status).toBe(503);
+      expect(errorLog.mock.calls.flat().join(' ')).toMatch(/over-privileged/);
+    } finally {
+      await appSandbox.end();
+    }
+  });
+
+  it('refuses to run when the login gains a role membership, even a SET-only one', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await admin.query(`GRANT pg_read_all_data TO ${SANDBOX_TEST_ROLE} WITH INHERIT FALSE, SET TRUE`);
+    try {
+      const err = await rejection(sandbox.run('SELECT 1'));
+      expect(err.status).toBe(503);
+      expect(errorLog.mock.calls.flat().join(' ')).toMatch(/over-privileged/);
+    } finally {
+      await admin.query(`REVOKE pg_read_all_data FROM ${SANDBOX_TEST_ROLE}`);
+    }
+    expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+  });
+
+  it('reports an unreachable database without leaking the host or port', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const broken = createSandbox({ ...sandboxTestDbConfig(), host: '127.0.0.1', port: 9 });
+    try {
+      const err = await rejection(broken.run('SELECT 1'));
+      expect(err.status).toBe(503);
+      expect(err.message).toBe('The query sandbox is unavailable right now. Try again later.');
+      expect(err.message).not.toMatch(/127\.0\.0\.1|ECONNREFUSED/);
+    } finally {
+      await broken.end();
+    }
+  });
+});
+
+describe('ensureSandboxLogin', () => {
+  it('rejects a role name that is not a plain identifier', async () => {
+    await expect(ensureSandboxLogin(admin, { name: 'x"; DROP ROLE y; --', password: 'long-enough-password' }))
+      .rejects.toThrow(/Invalid sandbox login name/);
+    await expect(ensureSandboxLogin(admin, { name: 'arrear_readonly', password: 'long-enough-password' }))
+      .rejects.toThrow(/Invalid sandbox login name/);
+  });
+
+  it('refuses to turn the connected role into the sandbox login', async () => {
+    const { rows } = await admin.query('SELECT current_user AS name');
+    await expect(ensureSandboxLogin(admin, { name: rows[0].name, password: 'long-enough-password' }))
+      .rejects.toThrow(/Refusing to turn the role you are connected as/);
+  });
+
+  it('is safe to run again, and fails loudly if the login has extra privileges', async () => {
+    const options = { name: SANDBOX_TEST_ROLE, password: SANDBOX_TEST_PASSWORD, connectionLimit: 8 };
+    await ensureSandboxLogin(admin, options);
+
+    await admin.query(`GRANT pg_read_all_data TO ${SANDBOX_TEST_ROLE}`);
+    try {
+      await expect(ensureSandboxLogin(admin, options)).rejects.toThrow(/extra privileges through: pg_read_all_data/);
+    } finally {
+      await admin.query(`REVOKE pg_read_all_data FROM ${SANDBOX_TEST_ROLE}`);
+    }
+  });
+
+  it('sets the backstop limits on the login role itself', async () => {
+    const { rows } = await admin.query(
+      `SELECT unnest(setconfig) AS setting FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole
+        WHERE r.rolname = $1 AND s.setdatabase = 0 ORDER BY 1`,
+      [SANDBOX_TEST_ROLE]
+    );
+    expect(rows.map((r) => r.setting)).toEqual([
+      'default_transaction_read_only=on',
+      'idle_in_transaction_session_timeout=15s',
+      'statement_timeout=10s',
+    ]);
+  });
+});
+
+describe('getSandboxConnectionConfig', () => {
+  const URL_A = 'postgresql://app_owner:pw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require';
+  const URL_SANDBOX = 'postgresql://arrear_sandbox:pw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require';
+
+  it('uses SANDBOX_DATABASE_URL when set', () => {
+    expect(getSandboxConnectionConfig({ DATABASE_URL: URL_A, SANDBOX_DATABASE_URL: URL_SANDBOX })).toEqual({
+      config: { connectionString: URL_SANDBOX },
+      reason: null,
+    });
+  });
+
+  it('refuses a "-pooler" host', () => {
+    const pooled = URL_SANDBOX.replace('ep-cool-123', 'ep-cool-123-pooler');
+    const { config, reason } = getSandboxConnectionConfig({ SANDBOX_DATABASE_URL: pooled });
+    expect(config).toBeNull();
+    expect(reason).toMatch(/-pooler/);
+  });
+
+  it('refuses the app\'s own URL, or any URL with the app\'s role', () => {
+    expect(getSandboxConnectionConfig({ DATABASE_URL: URL_A, SANDBOX_DATABASE_URL: URL_A }).config).toBeNull();
+    const sameRole = URL_A.replace(':pw@', ':other@');
+    expect(getSandboxConnectionConfig({ DATABASE_URL: URL_A, SANDBOX_DATABASE_URL: sameRole }).config).toBeNull();
+  });
+
+  it('never falls back to the app connection in production', () => {
+    const { config, reason } = getSandboxConnectionConfig({ DATABASE_URL: URL_A, DB_SANDBOX_USER: 'arrear_sandbox' });
+    expect(config).toBeNull();
+    expect(reason).toMatch(/SANDBOX_DATABASE_URL is not set/);
+  });
+
+  it('uses DB_SANDBOX_* locally, treating empty strings as unset', () => {
+    const env = {
+      DATABASE_URL: '', SANDBOX_DATABASE_URL: '',
+      DB_HOST: 'localhost', DB_PORT: '5432', DB_NAME: 'arrear_dev', DB_USER: 'me',
+      DB_SANDBOX_USER: 'arrear_sandbox', DB_SANDBOX_PASSWORD: 'secret',
+    };
+    expect(getSandboxConnectionConfig(env).config).toEqual({
+      host: 'localhost', port: '5432', database: 'arrear_dev', user: 'arrear_sandbox', password: 'secret',
+    });
+  });
+
+  it('refuses DB_SANDBOX_USER equal to DB_USER, and reports when nothing is set', () => {
+    expect(getSandboxConnectionConfig({ DB_USER: 'me', DB_SANDBOX_USER: 'me' }).config).toBeNull();
+    const { config, reason } = getSandboxConnectionConfig({});
+    expect(config).toBeNull();
+    expect(reason).toMatch(/DB_SANDBOX_USER is not set/);
+  });
+
+  it('describes a connection without its password', () => {
+    expect(describeConnection({ connectionString: URL_SANDBOX })).toBe(
+      'neondb on ep-cool-123.us-east-2.aws.neon.tech as arrear_sandbox'
+    );
+  });
+});

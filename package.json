@@ -13,7 +13,8 @@
     "test:watch": "vitest",
     "migrate:up": "node db/migrate.js up",
     "migrate:down": "node db/migrate.js down",
-    "migrate:create": "node-pg-migrate create --migrations-dir db/migrations --migration-file-language sql --migration-filename-format index --template-file-name db/migration-template.sql"
+    "migrate:create": "node-pg-migrate create --migrations-dir db/migrations --migration-file-language sql --migration-filename-format index --template-file-name db/migration-template.sql",
+    "sandbox:login": "node db/sandboxLogin.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
@@ -25,7 +26,7 @@
     "express-session": "^1.19.0",
     "helmet": "^8.3.0",
     "node-pg-migrate": "^9.0.1",
-    "pg": "^8.12.0"
+    "pg": "^8.23.0"
   },
   "devDependencies": {
     "supertest": "^7.3.2",
