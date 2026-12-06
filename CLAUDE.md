@@ -31,6 +31,10 @@ Revenue Intelligence, AI Analyst.
   before creating new ones. Do not duplicate a concept.
 - AI Analyst SQL runs under a read-only DB role, with table/column allowlists, a parser
   (SQLGlot), statement timeouts and row limits. Keyword filtering is not a security mechanism.
+- Untrusted SQL (rule preview now, the rule runner and AI Analyst later) runs only through
+  `server/services/sqlSandbox.js`: sandbox login role, READ ONLY, `SET LOCAL statement_timeout`,
+  cursor + row/byte cap, connection destroyed. Never on the app pool. Any GRANT to
+  `arrear_readonly` is a security change.
 - Audit logs are append-only. Actors are recorded from the session (`req.user`), never from the request body.
 
 ## Working rules
@@ -50,6 +54,8 @@ Revenue Intelligence, AI Analyst.
   migration files with a working Down section. Never edit an applied migration.
 - `npm run seed`: runs migrations, then reseeds synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
 - `node db/createUser.js --email ... --password ... --name ... --role owner`: create an account
+- `npm run sandbox:login`: create/reset the local read-only login for rule preview and print the
+  `.env` lines (local only; refuses when `DATABASE_URL` is set). Neon's is made by hand (DEPLOY.md).
 - `cd client && npm install && npm run dev`: UI on :5173, proxies `/api` to :3000
 - `npm test`: server tests (Vitest + Supertest) against a real `arrear_test` DB, rebuilt each run.
   Never mock the DB. Helpers live in `test/helpers/`. CI runs the same suite on every PR.

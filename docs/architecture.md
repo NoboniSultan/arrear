@@ -28,6 +28,7 @@ The three most important findings for 2.0:
    database,** including `users.password_hash`, `login_attempts` and `session`. It
    uses the app's write-capable connection pool with no statement timeout. The
    keyword filter does not prevent this. See §6.1.
+   *(Fixed 2026-12-06 by the preview sandbox; see §6.1.)*
 3. **The data model is single-tenant and revenue-specific.** No table has
    `organization_id`. `flagged_items` mixes generic finding fields with HCC/RAF-only
    columns. Actors are stored as free-text names, not user ids.
@@ -200,6 +201,35 @@ allowlisted tables/views only), `SET statement_timeout` per query, parser-based
 validation (SQLGlot) that checks statement type, tables, columns and functions, plus row
 limits and query logging. This applies to rule preview **and** the AI Analyst. Rule
 preview should not wait for Week 9.
+
+> **Update 2026-12-06: S1–S3 fixed for rule preview** (`fix/rule-preview-sandbox`, D9).
+> Preview now runs through `server/services/sqlSandbox.js`:
+>
+> 1. A separate LOGIN role (`arrear_sandbox` in production) whose only privileges come from the
+>    group role `arrear_readonly` (migration 002): SELECT on `flagged_items` and `programs`.
+>    Auth tables, sequences and file functions are denied by Postgres.
+> 2. A guard query that refuses to run if the login is over-privileged.
+> 3. `BEGIN READ ONLY` and `SET LOCAL statement_timeout` (5 s).
+> 4. `DECLARE … CURSOR FOR <sql>` over the extended protocol: one statement only, SELECT/VALUES
+>    only, and nothing appended after the analyst's text.
+> 5. `sandbox_fetch_json` caps rows (50) and bytes (1 MB) inside Postgres.
+> 6. The connection is destroyed after every preview.
+>
+> `isReadOnlyQuery` stays as a friendly first pass; it is not the boundary.
+>
+> **Why not the alternatives.** `SET ROLE` on the app connection can be undone from inside the
+> query (`set_config('role','none',true)` + `query_to_xml`); we verified that leaks password
+> hashes. A SECURITY DEFINER wrapper held against attacks but runs as the app role, so any
+> misuse fails open.
+>
+> **Residual risks, accepted for the demo:**
+> - Within the 5 s window, a preview can still burn resources (memory, WAL via
+>   `pg_logical_emit_message`) or cancel other previews by the same role. Per-user rate limits
+>   are the next PR.
+> - Catalog metadata (table and column names) is readable; values are not.
+> - No `organization_id` scoping.
+> - The function allowlist, column allowlists and the SQLGlot parser are still Week 9 (D7). S4/S5
+>   are unchanged.
 
 ### 6.2 Authorization
 

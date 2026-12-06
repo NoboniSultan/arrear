@@ -151,7 +151,19 @@ middleware arrays. The README already promises a second reviewer, and now the co
 hashes through preview. These fixes are also a first, small version of the D7 sandbox.
 
 **Consequences.** DB roles are created out-of-band (passwords never committed). Grants go in
-migrations.
+migrations. The password-less NOLOGIN group role `arrear_readonly` and its grants are created
+by migration; only LOGIN roles (with passwords) are created out of band. (Otherwise every
+fresh database would fail to migrate, and on Render a failed migration means the app doesn't
+start.)
+
+**Implemented 2026-12-06 (preview half, `fix/rule-preview-sandbox`).** Migration 002 creates
+`arrear_readonly` (SELECT on `flagged_items` and `programs` only) and `sandbox_fetch_json`.
+`server/services/sqlSandbox.js` runs preview SQL as a separate login role in a READ ONLY
+transaction with a 5 s `statement_timeout`, through a cursor capped at 50 rows / 1 MB inside
+Postgres, and destroys the connection afterwards. We chose a separate LOGIN role over
+`SET ROLE` on the app connection (escapable with `set_config('role','none',true)`, which we
+verified leaks password hashes) and over a SECURITY DEFINER wrapper (fails open if misused).
+Per-user rate limits and the CSRF header are separate follow-up PRs.
 
 ## D10: Testing: Vitest + Supertest + real Postgres; pytest
 
