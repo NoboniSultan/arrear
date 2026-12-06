@@ -59,7 +59,14 @@ async function ensureSandboxLogin(client, { name, password, connectionLimit = 4 
       `SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls AS admin,
               EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
                        WHERE m.member = r.oid AND g.rolname <> $2) AS other_memberships,
-              EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.roleid = r.oid) AS has_members,
+              -- Members that receive the role's privileges. On PG16+ a non-superuser
+              -- CREATEROLE role that creates a role gets an ADMIN-only membership
+              -- in it (no INHERIT, no SET), which grants nothing, so it doesn't
+              -- count. to_jsonb keeps this working on PG<16, which lacks those columns.
+              EXISTS (SELECT 1 FROM pg_auth_members m
+                       WHERE m.roleid = r.oid
+                         AND (COALESCE((to_jsonb(m)->>'inherit_option')::boolean, true)
+                              OR COALESCE((to_jsonb(m)->>'set_option')::boolean, true))) AS has_members,
               EXISTS (SELECT 1 FROM pg_shdepend d
                        WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = r.oid AND d.deptype = 'o')
                 OR EXISTS (SELECT 1 FROM pg_database WHERE datdba = r.oid) AS owns_objects
@@ -78,9 +85,17 @@ async function ensureSandboxLogin(client, { name, password, connectionLimit = 4 
   // CREATE/ALTER ROLE can't take $1 parameters, so the name is validated above
   // and both values are quoted by the driver.
   const role = client.escapeIdentifier(name);
-  const attributes = `LOGIN PASSWORD ${client.escapeLiteral(password)} ` +
-    `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT CONNECTION LIMIT ${limit}`;
-  await client.query(existing.length > 0 ? `ALTER ROLE ${role} WITH ${attributes}` : `CREATE ROLE ${role} WITH ${attributes}`);
+  const login = `LOGIN PASSWORD ${client.escapeLiteral(password)} INHERIT CONNECTION LIMIT ${limit}`;
+  if (existing.length > 0) {
+    // The pre-check above already refused any admin attribute, so only the
+    // login settings change. (A non-superuser may not even name NOSUPERUSER,
+    // NOREPLICATION or NOBYPASSRLS in ALTER ROLE.)
+    await client.query(`ALTER ROLE ${role} WITH ${login}`);
+  } else {
+    await client.query(
+      `CREATE ROLE ${role} WITH ${login} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+    );
+  }
 
   // Backstops in case a code path ever forgets its own limits. They must sit on
   // the login role: settings on a group role don't apply to its members.

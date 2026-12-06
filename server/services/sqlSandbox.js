@@ -26,8 +26,9 @@
 //    message ever reaches node-postgres, where it could crash the process.
 // 7. The connection is always destroyed afterwards (release(true)). That rolls
 //    back and drops any advisory locks, session settings or cursors the query
-//    made. A query can also kill its own connection (pg_terminate_backend), so
-//    an 'error' listener is attached first, or Node would crash.
+//    made. A query can also kill its own or a sibling's connection
+//    (pg_terminate_backend), so every sandbox client has an 'error' listener
+//    from the moment it is created, or Node would crash.
 //
 // Error rule: if Postgres rejected the query, it's the caller's problem (400,
 // Postgres's message only). If we couldn't talk to Postgres, it's ours (503,
@@ -168,9 +169,9 @@ function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_M
     } catch (err) {
       throw mapError(err, { timeoutMs, maxBytes });
     }
-    // First thing after connect: a query that kills its own backend makes the
-    // client emit 'error', and an unhandled 'error' event crashes Node.
-    client.on('error', (err) => console.error('[sql sandbox] connection error:', err.message));
+    // A query that kills its own backend (or a sibling's) makes the client
+    // emit 'error'. SandboxClient (sqlSandboxGuards.js) listens for that from
+    // the moment it is created; an unhandled 'error' event would crash Node.
 
     try {
       await client.query(

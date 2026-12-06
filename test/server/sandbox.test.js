@@ -216,6 +216,40 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
     expect(err.message.length).toBeLessThan(600);
   });
 
+  it('hands out connections that already have an error listener (pg-pool removes its own)', async () => {
+    const client = await sandbox.pool.connect();
+    try {
+      expect(client.listenerCount('error')).toBeGreaterThan(0);
+    } finally {
+      client.release(true);
+    }
+  });
+
+  it('survives a preview that keeps killing sibling sandbox connections while others connect', async () => {
+    // The race the second review reproduced: a killed backend's FATAL error can
+    // land in the same chunk as "ready", before run() gets the client.
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const racer = createSandbox(sandboxTestDbConfig(), { maxConnections: 3 });
+    const killer = `SELECT count(*) AS n FROM generate_series(1, 20000) g
+       WHERE (SELECT count(pg_terminate_backend(s.pid))
+                FROM pg_stat_get_activity(CASE WHEN g > 0 THEN NULL END::int) s
+               WHERE s.usesysid = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+                 AND s.pid <> pg_backend_pid()) >= 0
+         AND pg_stat_clear_snapshot()::text = ''`;
+    try {
+      const deadline = Date.now() + 2500;
+      const kill = racer.run(killer, { timeoutMs: 3000 }).catch(() => {});
+      const loop = async () => {
+        while (Date.now() < deadline) await racer.run('SELECT 1 AS ok').catch(() => {});
+      };
+      await Promise.all([kill, loop(), loop()]);
+      // Still alive, and a fresh query works.
+      expect(await racer.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+    } finally {
+      await racer.end();
+    }
+  }, 15000);
+
   it('closes every connection it opened', async () => {
     await sandbox.run('SELECT 1');
     await sandbox.run('SELECT 2');
@@ -308,6 +342,27 @@ describe('ensureSandboxLogin', () => {
       expect(rows).toEqual([{ rolcanlogin: false, rolcreatedb: true }]); // untouched
     } finally {
       await admin.query(`DROP ROLE IF EXISTS ${victim}`);
+    }
+  });
+
+  it('can reset a login that a non-superuser CREATEROLE role created (PG16+ creator membership)', async () => {
+    const creator = 'arrear_sandbox_creator_test';
+    const login = 'arrear_sandbox_cr_test';
+    await admin.query(`DROP ROLE IF EXISTS ${login}`);
+    await admin.query(`DROP ROLE IF EXISTS ${creator}`);
+    await admin.query(`CREATE ROLE ${creator} LOGIN CREATEROLE PASSWORD 'creator-test-only'`);
+    await admin.query(`GRANT arrear_readonly TO ${creator} WITH ADMIN OPTION`);
+    const asCreator = new Client({ ...testDbConfig(), user: creator, password: 'creator-test-only' });
+    await asCreator.connect();
+    try {
+      const options = { name: login, password: 'long-enough-password' };
+      await ensureSandboxLogin(asCreator, options);
+      await ensureSandboxLogin(asCreator, { ...options, password: 'another-long-password' });
+      await ensureSandboxLogin(admin, options);
+    } finally {
+      await asCreator.end();
+      await admin.query(`DROP ROLE IF EXISTS ${login}`);
+      await admin.query(`DROP ROLE IF EXISTS ${creator}`);
     }
   });
 

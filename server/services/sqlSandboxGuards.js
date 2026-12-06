@@ -85,12 +85,21 @@ function guardStream(stream, limit) {
   return guarded;
 }
 
-// A pg Client whose connection enforces the message size limit. Passed to
-// pg-pool through its documented `Client` option.
+// A pg Client whose connection enforces the message size limit, and which
+// always has an 'error' listener. Passed to pg-pool through its documented
+// `Client` option.
 function guardedClientClass(maxMessageBytes) {
   return class SandboxClient extends Client {
     constructor(config) {
       super(config);
+      // A query can kill other sandbox connections (same role), and a killed
+      // connection's FATAL error can arrive in the same network chunk as its
+      // "ready" message. pg-pool removes its own 'error' listener when it hands
+      // the client out, and the error is parsed before the code awaiting
+      // pool.connect() runs, so a listener attached after connect is too late:
+      // an 'error' event with no listener crashes Node. This one is there from
+      // the start and never removed.
+      this.on('error', (err) => console.error('[sql sandbox] connection error:', err.message));
       const connection = this.connection;
       if (typeof connection.attachListeners !== 'function') {
         throw new Error('sqlSandbox: this pg version has no Connection.attachListeners; the message size guard cannot be installed');
