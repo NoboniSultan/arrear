@@ -1,7 +1,8 @@
-// Characterization tests for the 1.0 SQL gatekeeper. They pin down what the
-// keyword-based check does today, including the gaps the Week 1 audit found
-// (docs/architecture.md §6.1). Tests under "KNOWN GAPS" assert the current,
-// unsafe behaviour on purpose: fix/rule-preview-sandbox flips them.
+// Characterization tests for the 1.0 SQL keyword check. It is a fast,
+// friendly first pass, NOT a security boundary: the queries in the
+// "still allows" block below pass it on purpose, and the sandbox
+// (server/services/sqlSandbox.js) is what blocks them. See rules.test.js and
+// sandbox.test.js. A real parser and allowlists replace this in Week 9 (D7).
 
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
@@ -61,8 +62,9 @@ describe('isReadOnlyQuery: rejects', () => {
   });
 });
 
-describe('isReadOnlyQuery: KNOWN GAPS (fixed in fix/rule-preview-sandbox)', () => {
-  // Security gaps: these pass validation today but should not.
+describe('isReadOnlyQuery still allows these; the sandbox blocks them', () => {
+  // Security gaps in the keyword check. Each passes here and is denied by the
+  // sandbox's read-only login (rules.test.js, sandbox.test.js).
   it('S1: allows reading password hashes from the users table', () => {
     expect(isReadOnlyQuery('SELECT email, password_hash FROM users').ok).toBe(true);
   });
@@ -83,7 +85,13 @@ describe('isReadOnlyQuery: KNOWN GAPS (fixed in fix/rule-preview-sandbox)', () =
     expect(isReadOnlyQuery("SELECT pg_read_file('PG_VERSION')").ok).toBe(true);
   });
 
-  // Usability gaps: these are safe but rejected today.
+  it('allows a close-paren payload that would escape a LIMIT wrapper', () => {
+    expect(isReadOnlyQuery('SELECT * FROM flagged_items) x --').ok).toBe(true);
+  });
+});
+
+describe('isReadOnlyQuery: usability gaps (fixed with the parser in Week 9)', () => {
+  // These are safe but rejected today.
   it('S4: rejects a harmless comment that contains the word "do"', () => {
     expect(isReadOnlyQuery('-- do not count archived rules\nSELECT 1').ok).toBe(false);
   });

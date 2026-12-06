@@ -1,38 +1,34 @@
-const pool = require('../config/db');
 const { isReadOnlyQuery } = require('./sqlValidationService');
+const { runReadOnlyQuery, SandboxError } = require('./sqlSandbox');
 
 const PREVIEW_ROW_LIMIT = 50;
+const PREVIEW_TIMEOUT_MS = 5000;
+const PREVIEW_MAX_BYTES = 1024 * 1024;
 
-// Wraps the analyst's query as a subquery and applies LIMIT to the outer
-// SELECT, rather than string-splicing any LIMIT the analyst already wrote.
-// That way the cap holds regardless of what's inside — a bigger LIMIT, no
-// LIMIT at all, or one buried inside a CTE.
-function wrapWithHardLimit(sqlQuery) {
-  const stripped = sqlQuery.trim().replace(/;\s*$/, '');
-  return `SELECT * FROM (${stripped}) AS rule_preview_subquery LIMIT ${PREVIEW_ROW_LIMIT}`;
-}
-
-// PRODUCTION NOTE: this reuses Arrear's normal connection pool for now,
-// because in this synthetic-data phase there is only one local Postgres
-// database and no separate Epic Clarity connection yet. Once this previews
-// against a real EMR-backed source, it MUST run through a read-only replica
-// or a database role granted SELECT only — never a connection that also has
-// write access — so a bug (or a query that somehow slips past
-// isReadOnlyQuery) can't mutate real patient data.
+// Runs an analyst's in-progress rule query and returns a small sample.
+//
+// isReadOnlyQuery is only a fast first check that gives a friendly message
+// for obvious mistakes. It is NOT the security boundary: the sandbox is
+// (server/services/sqlSandbox.js): a read-only login that can read only
+// allowlisted tables, inside a READ ONLY transaction, with a time limit and a
+// row and byte cap enforced by Postgres.
 async function previewRule(sqlQuery) {
   const validation = isReadOnlyQuery(sqlQuery);
   if (!validation.ok) {
-    throw new Error(validation.reason);
+    throw new SandboxError(400, validation.reason);
   }
 
-  const limitedQuery = wrapWithHardLimit(sqlQuery);
-  const result = await pool.query(limitedQuery);
+  const rows = await runReadOnlyQuery(sqlQuery, {
+    rowLimit: PREVIEW_ROW_LIMIT,
+    timeoutMs: PREVIEW_TIMEOUT_MS,
+    maxBytes: PREVIEW_MAX_BYTES,
+  });
 
   return {
-    rowCount: result.rowCount,
-    sampleRows: result.rows,
+    rowCount: rows.length,
+    sampleRows: rows,
     executedAt: new Date().toISOString(),
   };
 }
 
-module.exports = { previewRule };
+module.exports = { previewRule, PREVIEW_ROW_LIMIT, PREVIEW_TIMEOUT_MS, PREVIEW_MAX_BYTES };
