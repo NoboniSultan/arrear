@@ -33,7 +33,7 @@ Revenue Intelligence, AI Analyst.
   (SQLGlot), statement timeouts and row limits. Keyword filtering is not a security mechanism.
 - Untrusted SQL (rule preview now, the rule runner and AI Analyst later) runs only through
   `server/services/sqlSandbox.js`: sandbox login role, READ ONLY, `SET LOCAL statement_timeout`,
-  cursor + row/byte cap, connection destroyed. Never on the app pool. Any GRANT to
+  cursor + row/byte cap, server message size limit, connection destroyed. Never on the app pool. Any GRANT to
   `arrear_readonly` is a security change.
 - Audit logs are append-only. Actors are recorded from the session (`req.user`), never from the request body.
 

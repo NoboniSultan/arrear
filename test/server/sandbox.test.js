@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { Client } = require('pg');
 const { createSandbox, SandboxError } = require('../../server/services/sqlSandbox.js');
+const { createFrameGuard, parseJsonExact } = require('../../server/services/sqlSandboxGuards.js');
 const { getSandboxConnectionConfig, describeConnection } = require('../../server/config/dbConnection.js');
 const { ensureSandboxLogin } = require('../../db/sandboxLogin.js');
 const {
@@ -63,6 +64,13 @@ describe('sqlSandbox.run: results', () => {
     expect(rows).toEqual([{ n: 1.5, d: '2026-01-15', t: 'x', z: null }]);
   });
 
+  it('keeps big integers and long decimals exact (as strings) instead of rounding them', async () => {
+    const rows = await sandbox.run(
+      'SELECT 9007199254740993::bigint AS big, 12345678901234567.89::numeric AS amt, 42::bigint AS small, 123.45::numeric AS money'
+    );
+    expect(rows).toEqual([{ big: '9007199254740993', amt: '12345678901234567.89', small: 42, money: 123.45 }]);
+  });
+
   it('rejects an empty query with 400', async () => {
     const err = await rejection(sandbox.run('   '));
     expect(err).toBeInstanceOf(SandboxError);
@@ -72,6 +80,7 @@ describe('sqlSandbox.run: results', () => {
   it('refuses limits that are not positive integers (they are put into SQL text)', async () => {
     await expect(sandbox.run('SELECT 1', { timeoutMs: '1000; RESET ALL' })).rejects.toThrow(/positive integer/);
     await expect(sandbox.run('SELECT 1', { rowLimit: 0 })).rejects.toThrow(/positive integer/);
+    await expect(sandbox.run('SELECT 1', { maxBytes: 4 * 1024 * 1024 })).rejects.toThrow(/headroom/);
   });
 });
 
@@ -183,6 +192,30 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
     expect(errorLog.mock.calls.flat().join(' ')).toMatch(/simulated backend termination/);
   });
 
+  it('rejects an oversized error message before Node buffers it (a 600 MB one used to crash the server)', async () => {
+    // Postgres echoes the whole value in "invalid input syntax for type integer".
+    const err = await rejection(sandbox.run("SELECT repeat('x', 3000000)::int"));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/oversized message/);
+    expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+  });
+
+  it('rejects other oversized server messages too (a huge setting report)', async () => {
+    const err = await rejection(
+      sandbox.run("SELECT length(set_config('application_name', repeat('x', 3000000), false)) AS n")
+    );
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/oversized message/);
+  });
+
+  it('cuts long Postgres error messages short', async () => {
+    const err = await rejection(sandbox.run("SELECT repeat('y', 5000)::int"));
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/^invalid input syntax for type integer/);
+    expect(err.message).toMatch(/\(truncated\)$/);
+    expect(err.message.length).toBeLessThan(600);
+  });
+
   it('closes every connection it opened', async () => {
     await sandbox.run('SELECT 1');
     await sandbox.run('SELECT 2');
@@ -224,6 +257,18 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
     expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
   });
 
+  it('refuses to run when the login can read even one column of users', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await admin.query(`GRANT SELECT (email) ON users TO ${SANDBOX_TEST_ROLE}`);
+    try {
+      const err = await rejection(sandbox.run('SELECT 1'));
+      expect(err.status).toBe(503);
+      expect(errorLog.mock.calls.flat().join(' ')).toMatch(/over-privileged/);
+    } finally {
+      await admin.query(`REVOKE SELECT (email) ON users FROM ${SANDBOX_TEST_ROLE}`);
+    }
+  });
+
   it('reports an unreachable database without leaking the host or port', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = createSandbox({ ...sandboxTestDbConfig(), host: '127.0.0.1', port: 9 });
@@ -252,13 +297,28 @@ describe('ensureSandboxLogin', () => {
       .rejects.toThrow(/Refusing to turn the role you are connected as/);
   });
 
+  it('refuses to take over an existing role that is not a sandbox login', async () => {
+    const victim = 'arrear_sandbox_victim_test';
+    await admin.query(`DROP ROLE IF EXISTS ${victim}`);
+    await admin.query(`CREATE ROLE ${victim} NOLOGIN CREATEDB`);
+    try {
+      await expect(ensureSandboxLogin(admin, { name: victim, password: 'long-enough-password' }))
+        .rejects.toThrow(/doesn't look like a sandbox login \(admin\)/);
+      const { rows } = await admin.query('SELECT rolcanlogin, rolcreatedb FROM pg_roles WHERE rolname = $1', [victim]);
+      expect(rows).toEqual([{ rolcanlogin: false, rolcreatedb: true }]); // untouched
+    } finally {
+      await admin.query(`DROP ROLE IF EXISTS ${victim}`);
+    }
+  });
+
   it('is safe to run again, and fails loudly if the login has extra privileges', async () => {
     const options = { name: SANDBOX_TEST_ROLE, password: SANDBOX_TEST_PASSWORD, connectionLimit: 8 };
     await ensureSandboxLogin(admin, options);
 
     await admin.query(`GRANT pg_read_all_data TO ${SANDBOX_TEST_ROLE}`);
     try {
-      await expect(ensureSandboxLogin(admin, options)).rejects.toThrow(/extra privileges through: pg_read_all_data/);
+      // Refused before anything is changed.
+      await expect(ensureSandboxLogin(admin, options)).rejects.toThrow(/doesn't look like a sandbox login \(other memberships\)/);
     } finally {
       await admin.query(`REVOKE pg_read_all_data FROM ${SANDBOX_TEST_ROLE}`);
     }
@@ -330,5 +390,49 @@ describe('getSandboxConnectionConfig', () => {
     expect(describeConnection({ connectionString: URL_SANDBOX })).toBe(
       'neondb on ep-cool-123.us-east-2.aws.neon.tech as arrear_sandbox'
     );
+  });
+});
+
+describe('createFrameGuard (server message size limit)', () => {
+  // A backend message: 1 type byte, int32 length (counting itself), body.
+  function message(type, bodyLength) {
+    const buf = Buffer.alloc(5 + bodyLength, 0x61);
+    buf.write(type, 0);
+    buf.writeUInt32BE(4 + bodyLength, 1);
+    return buf;
+  }
+
+  it('accepts messages within the limit, however the bytes are split into chunks', () => {
+    const stream = Buffer.concat([message('D', 10), message('C', 3), message('Z', 1)]);
+    for (let split = 1; split < stream.length; split += 1) {
+      const check = createFrameGuard(100);
+      expect(check(stream.subarray(0, split))).toBeNull();
+      expect(check(stream.subarray(split))).toBeNull();
+    }
+  });
+
+  it('rejects a message whose declared length is over the limit, from its header alone', () => {
+    const check = createFrameGuard(100);
+    expect(check(message('D', 10))).toBeNull();
+    const big = message('E', 200);
+    expect(check(big.subarray(0, 3))).toBeNull(); // header not complete yet
+    expect(check(big.subarray(3, 5))?.name).toBe('MessageTooLargeError');
+  });
+
+  it('rejects a corrupt length smaller than the length field itself', () => {
+    const bad = Buffer.from([0x44, 0, 0, 0, 2]);
+    expect(createFrameGuard(100)(bad)?.name).toBe('MessageTooLargeError');
+  });
+});
+
+describe('parseJsonExact', () => {
+  it('keeps numbers a double holds exactly as numbers, and the rest as exact strings', () => {
+    expect(parseJsonExact('{"a":1,"b":-2.5,"c":9007199254740991,"d":9007199254740993,"e":1e+100,"f":0.1234567890123456789}'))
+      .toEqual({ a: 1, b: -2.5, c: 9007199254740991, d: '9007199254740993', e: 1e100, f: '0.1234567890123456789' });
+  });
+
+  it('leaves digits inside strings alone, including escaped quotes', () => {
+    expect(parseJsonExact('{"s":"9007199254740993","t":"say \\"12345678901234567890\\" ok","n":null}'))
+      .toEqual({ s: '9007199254740993', t: 'say "12345678901234567890" ok', n: null });
   });
 });

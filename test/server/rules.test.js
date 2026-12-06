@@ -258,8 +258,10 @@ describe('rule preview: sandbox blocks other attacks', () => {
   });
 
   it('cannot move a sequence with setval', async () => {
-    const res = await preview("SELECT setval('rules_id_seq', 1)");
+    // 100000, far from the current id, so a successful setval would show.
+    const res = await preview("SELECT setval('rules_id_seq', 100000)");
     expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/permission denied for sequence rules_id_seq/);
 
     const next = await createDraftRule(analystAgent);
     expect(next.id).toBe(rule.id + 1);

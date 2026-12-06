@@ -139,8 +139,10 @@ describe('002_readonly_role', () => {
   it('lets arrear_readonly read exactly the allowlisted tables and nothing else', async () => {
     await migrate();
 
+    // has_any_column_privilege is also true for column-level grants such as
+    // GRANT SELECT (password_hash) ON users, which has_table_privilege misses.
     const { rows: tables } = await client.query(
-      `SELECT tablename AS t, has_table_privilege('arrear_readonly', format('public.%I', tablename), 'SELECT') AS can
+      `SELECT tablename AS t, has_any_column_privilege('arrear_readonly', format('public.%I', tablename), 'SELECT') AS can
          FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
     );
     expect(tables.length).toBeGreaterThan(READONLY_ALLOWLIST.length);

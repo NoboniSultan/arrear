@@ -160,7 +160,8 @@ start.)
 `arrear_readonly` (SELECT on `flagged_items` and `programs` only) and `sandbox_fetch_json`.
 `server/services/sqlSandbox.js` runs preview SQL as a separate login role in a READ ONLY
 transaction with a 5 s `statement_timeout`, through a cursor capped at 50 rows / 1 MB inside
-Postgres, and destroys the connection afterwards. We chose a separate LOGIN role over
+Postgres, limits every server message to 2 MB on the wire (an oversized error message could
+otherwise crash Node), and destroys the connection afterwards. We chose a separate LOGIN role over
 `SET ROLE` on the app connection (escapable with `set_config('role','none',true)`, which we
 verified leaks password hashes) and over a SECURITY DEFINER wrapper (fails open if misused).
 Per-user rate limits and the CSRF header are separate follow-up PRs.

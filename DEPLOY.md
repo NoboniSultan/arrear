@@ -146,8 +146,15 @@ admin attributes" or "is a member of another role", someone changed that role
 by hand. Undo it as the owner role (`ALTER ROLE arrear_readonly NOLOGIN;` or
 `REVOKE <role> FROM arrear_readonly;`) and redeploy. If
 `GRANT arrear_readonly TO arrear_sandbox` fails with "permission denied to grant
-role", `arrear_readonly` was created by a different role: drop it, redeploy so
-the migration recreates it, then run step 6 again.
+role", `arrear_readonly` was created earlier by a different role, which holds
+the right to grant it. Have that role (or the Neon owner role that created it)
+run `GRANT arrear_readonly TO arrear_sandbox;` itself, or run
+`GRANT arrear_readonly TO <your owner role> WITH ADMIN OPTION;` once and then
+repeat step 6. Don't drop `arrear_readonly`: it holds the migration's grants, and
+a redeploy will not re-run migration 002 (it's already recorded as applied). If
+you really need to rebuild it, run from your machine, with your Neon
+`DATABASE_URL`, `npm run migrate:down` (which undoes only 002 while it is the
+latest migration), then drop the role as its creator, then `npm run migrate:up`.
 
 **Rotating the password later:** create `arrear_sandbox_2` the same way, swap
 `SANDBOX_DATABASE_URL` in Render, redeploy, then `DROP ROLE arrear_sandbox;`.

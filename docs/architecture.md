@@ -208,11 +208,15 @@ preview should not wait for Week 9.
 > 1. A separate LOGIN role (`arrear_sandbox` in production) whose only privileges come from the
 >    group role `arrear_readonly` (migration 002): SELECT on `flagged_items` and `programs`.
 >    Auth tables, sequences and file functions are denied by Postgres.
-> 2. A guard query that refuses to run if the login is over-privileged.
+> 2. A guard query that refuses to run if the login is over-privileged, including any
+>    column-level grant on `users`, `session` or `login_attempts`.
 > 3. `BEGIN READ ONLY` and `SET LOCAL statement_timeout` (5 s).
 > 4. `DECLARE … CURSOR FOR <sql>` over the extended protocol: one statement only, SELECT/VALUES
 >    only, and nothing appended after the analyst's text.
-> 5. `sandbox_fetch_json` caps rows (50) and bytes (1 MB) inside Postgres.
+> 5. `sandbox_fetch_json` caps rows (50) and bytes (1 MB) inside Postgres. Every other server
+>    message (errors that echo a value, notices, setting reports) is limited to 2 MB on the wire
+>    (`sqlSandboxGuards.js`). Before that limit, one `SELECT repeat('x', 600000000)::int`
+>    crashed the Node process.
 > 6. The connection is destroyed after every preview.
 >
 > `isReadOnlyQuery` stays as a friendly first pass; it is not the boundary.

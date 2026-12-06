@@ -51,6 +51,29 @@ async function ensureSandboxLogin(client, { name, password, connectionLimit = 4 
   if (existing.length > 0 && name === (await currentUser(client))) {
     throw new Error(`Refusing to turn the role you are connected as (${name}) into the sandbox login.`);
   }
+  // An existing role is only reset if it already looks like a sandbox login.
+  // Otherwise a typo in --name (say, "postgres") would strip an admin role's
+  // powers and replace its password without any error.
+  if (existing.length > 0) {
+    const { rows: [role] } = await client.query(
+      `SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls AS admin,
+              EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+                       WHERE m.member = r.oid AND g.rolname <> $2) AS other_memberships,
+              EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.roleid = r.oid) AS has_members,
+              EXISTS (SELECT 1 FROM pg_shdepend d
+                       WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = r.oid AND d.deptype = 'o')
+                OR EXISTS (SELECT 1 FROM pg_database WHERE datdba = r.oid) AS owns_objects
+         FROM pg_roles r WHERE r.rolname = $1`,
+      [name, READONLY_GROUP]
+    );
+    const problems = Object.entries(role).filter(([, value]) => value).map(([key]) => key.replace('_', ' '));
+    if (problems.length > 0) {
+      throw new Error(
+        `Role ${name} already exists and doesn't look like a sandbox login (${problems.join(', ')}). ` +
+          'Refusing to change it; pick another --name.'
+      );
+    }
+  }
 
   // CREATE/ALTER ROLE can't take $1 parameters, so the name is validated above
   // and both values are quoted by the driver.

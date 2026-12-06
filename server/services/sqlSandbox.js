@@ -21,8 +21,9 @@
 //    data-modifying CTEs), and nothing follows the analyst's text, so it can't
 //    close a wrapper and escape a LIMIT.
 // 6. public.sandbox_fetch_json (migration 002) caps rows AND bytes inside
-//    Postgres, so an oversized value never reaches Node, where it could crash
-//    the process.
+//    Postgres. Every other server message (errors, notices, setting reports)
+//    is size-limited on the wire (sqlSandboxGuards.js), so no oversized
+//    message ever reaches node-postgres, where it could crash the process.
 // 7. The connection is always destroyed afterwards (release(true)). That rolls
 //    back and drops any advisory locks, session settings or cursors the query
 //    made. A query can also kill its own connection (pg_terminate_backend), so
@@ -34,21 +35,35 @@
 
 const { Pool, DatabaseError } = require('pg');
 const { getSandboxConnectionConfig, describeConnection } = require('../config/dbConnection');
+const { MessageTooLargeError, guardedClientClass, parseJsonExact } = require('./sqlSandboxGuards');
 
 const READONLY_GROUP = 'arrear_readonly';
 const UNAVAILABLE = 'The query sandbox is unavailable right now. Try again later.';
 
 const DEFAULT_LIMITS = Object.freeze({ rowLimit: 50, timeoutMs: 5000, maxBytes: 1024 * 1024 });
+// Largest single message the server may send a sandbox connection. One result
+// row is at most maxBytes (sandbox_fetch_json raises before sending a row that
+// would go over), so this leaves headroom above the 1 MB default.
+const DEFAULT_MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
+const MESSAGE_OVERHEAD_BYTES = 64 * 1024;
+// Postgres messages passed to the caller are cut to this length.
+const MAX_ERROR_MESSAGE_CHARS = 500;
 
 // Refuses to run when the login can do more than read the allowlist. MEMBER is
 // transitive, so a group role that later gained SUPERUSER is caught too.
+// has_any_column_privilege also catches column-level grants such as
+// GRANT SELECT (password_hash) ON users, which has_table_privilege misses.
+// to_regclass is NULL for a table that doesn't exist yet (connect-pg-simple
+// creates "session" on first use).
 const GUARD_SQL = `
 SELECT (session_user <> current_user
   OR EXISTS (SELECT 1 FROM pg_roles x
              WHERE pg_has_role(session_user, x.oid, 'MEMBER')
                AND (x.rolsuper OR x.rolcreaterole OR x.rolcreatedb OR x.rolbypassrls OR x.rolreplication
                     OR x.rolname NOT IN (session_user::text, $1)))
-  OR has_table_privilege('public.users', 'SELECT')) AS unsafe`;
+  OR EXISTS (SELECT 1 FROM unnest(ARRAY['public.users', 'public.session', 'public.login_attempts']) AS t(name)
+             WHERE to_regclass(t.name) IS NOT NULL
+               AND has_any_column_privilege(to_regclass(t.name), 'SELECT'))) AS unsafe`;
 
 class SandboxError extends Error {
   constructor(status, message, cause) {
@@ -64,8 +79,20 @@ function formatMegabytes(bytes) {
   return Number.isInteger(mb) ? String(mb) : mb.toFixed(1);
 }
 
+function truncate(text, max = MAX_ERROR_MESSAGE_CHARS) {
+  const value = String(text);
+  return value.length > max ? `${value.slice(0, max)}… (truncated)` : value;
+}
+
 function mapError(err, { timeoutMs, maxBytes }) {
   if (err instanceof SandboxError) return err;
+  if (err instanceof MessageTooLargeError) {
+    return new SandboxError(
+      400,
+      'The query made the server send an oversized message (for example an error that repeats a huge value). Use smaller values.',
+      err
+    );
+  }
   // Only errors the Postgres server sent back have a SQLSTATE. Node's own
   // network errors also have a `code` (ECONNREFUSED, ETIMEDOUT...), and their
   // message names the host and port, so they must never reach the caller.
@@ -89,20 +116,20 @@ function mapError(err, { timeoutMs, maxBytes }) {
   if (!code || /^(08|28|3D|53|57P|XX|P0)/.test(code)) {
     return logged(new SandboxError(503, UNAVAILABLE, err));
   }
-  return new SandboxError(400, err.message, err);
+  return new SandboxError(400, truncate(err.message), err);
 }
 
 function logged(sandboxError) {
   const cause = sandboxError.cause;
-  console.error('[sql sandbox]', sandboxError.message, cause ? `(${cause.code || 'no code'}: ${cause.message})` : '');
+  console.error('[sql sandbox]', sandboxError.message, cause ? `(${cause.code || 'no code'}: ${truncate(cause.message)})` : '');
   return sandboxError;
 }
 
 /**
  * @param {object} config pg connection config for the sandbox LOGIN role
- * @param {{ maxConnections?: number }} [options]
+ * @param {{ maxConnections?: number, maxMessageBytes?: number }} [options]
  */
-function createSandbox(config, { maxConnections = 2 } = {}) {
+function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES } = {}) {
   // Deliberately no statement_timeout/options here: startup parameters can be
   // overridden from SQL, and Neon's pooler rejects them. Limits are set per
   // transaction in run().
@@ -111,6 +138,7 @@ function createSandbox(config, { maxConnections = 2 } = {}) {
     max: maxConnections,
     connectionTimeoutMillis: 10000,
     application_name: 'arrear-sandbox',
+    Client: guardedClientClass(maxMessageBytes),
   });
   pool.on('error', (err) => console.error('[sql sandbox] idle connection error:', err.message));
 
@@ -125,6 +153,9 @@ function createSandbox(config, { maxConnections = 2 } = {}) {
     // These end up in SQL text, so they must be trusted integers, never user input.
     for (const [key, value] of Object.entries({ rowLimit, timeoutMs, maxBytes })) {
       if (!Number.isInteger(value) || value < 1) throw new Error(`sqlSandbox: ${key} must be a positive integer`);
+    }
+    if (maxBytes + MESSAGE_OVERHEAD_BYTES > maxMessageBytes) {
+      throw new Error('sqlSandbox: maxBytes must leave 64 KB of headroom under maxMessageBytes');
     }
     if (typeof sql !== 'string' || !sql.trim()) {
       throw new SandboxError(400, 'Query is empty.');
@@ -164,12 +195,14 @@ function createSandbox(config, { maxConnections = 2 } = {}) {
         queryMode: 'extended',
         query_timeout: timeoutMs + 2000,
       });
+      // ::text so pg doesn't JSON.parse the rows itself: parseJsonExact keeps
+      // big integers and long decimals exact instead of rounding them.
       const result = await client.query({
-        text: 'SELECT j FROM public.sandbox_fetch_json($1, $2, $3) AS j',
+        text: 'SELECT j::text AS j FROM public.sandbox_fetch_json($1, $2, $3) AS j',
         values: ['sandbox_cursor', rowLimit, maxBytes],
         query_timeout: timeoutMs + 2000,
       });
-      return result.rows.map((row) => row.j);
+      return result.rows.map((row) => parseJsonExact(row.j));
     } catch (err) {
       throw mapError(err, { timeoutMs, maxBytes });
     } finally {
