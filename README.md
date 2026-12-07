@@ -72,6 +72,7 @@ client/
 db/
   migrations/     numbered SQL migrations (001_baseline = the 1.0 schema)
   migrate.js      runs migrations with the app's DB settings
+  sandboxLogin.js creates the local read-only login for rule preview
   seed.js         synthetic app dataset for local dev/testing
   createUser.js   the only way to create a login — see "Getting started" below
 ```
@@ -93,6 +94,18 @@ cp .env.example .env          # backend config; edit with your local Postgres cr
 cp client/.env.example client/.env
 npm run migrate:up            # creates/updates every table; safe to re-run
 ```
+
+Then create the read-only login that rule preview connects as, and paste the
+two lines it prints into `.env`:
+
+```bash
+npm run sandbox:login         # creates/resets the arrear_sandbox role (local only)
+```
+
+Rule preview runs analysts' SQL through this login, which can read only the
+tables migration 002 allows (`flagged_items`, `programs`), inside a read-only
+transaction with a 5-second limit. Without it the app still runs, but preview
+returns "unavailable". See `server/services/sqlSandbox.js`.
 
 Schema changes are always new files in `db/migrations/`. Create one with
 `npm run migrate:create -- short-name`, fill in its Up and Down sections, and

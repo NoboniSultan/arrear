@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 // createRequire (not import) because the config bundler can't inline this
 // CommonJS helper, which itself requires dotenv.
 const require = createRequire(import.meta.url);
-const { TEST_DB_NAME } = require('./test/helpers/testDb.cjs');
+const { TEST_DB_NAME, SANDBOX_TEST_ROLE, SANDBOX_TEST_PASSWORD } = require('./test/helpers/testDb.cjs');
 
 export default defineConfig({
   test: {
@@ -22,6 +22,10 @@ export default defineConfig({
       ALLOWED_ORIGIN: '',
       OLLAMA_URL: 'http://127.0.0.1:9', // nothing listens here; tests never call a real model
       SESSION_SECRET: 'test-only-session-secret-not-used-anywhere-else',
+      // Rule preview connects as the test sandbox login (created in globalSetup).
+      SANDBOX_DATABASE_URL: '',
+      DB_SANDBOX_USER: SANDBOX_TEST_ROLE,
+      DB_SANDBOX_PASSWORD: SANDBOX_TEST_PASSWORD,
     },
     // Every test file shares one database, so files run one at a time. Each
     // file still gets its own process (fresh module cache, pool, rate limiter).

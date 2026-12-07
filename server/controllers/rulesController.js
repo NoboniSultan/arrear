@@ -3,6 +3,7 @@ const RuleVersion = require('../models/ruleVersion');
 const RuleReview = require('../models/ruleReview');
 const { previewRule: runPreview } = require('../services/rulePreviewService');
 const { isReadOnlyQuery } = require('../services/sqlValidationService');
+const { SandboxError } = require('../services/sqlSandbox');
 
 const EDITABLE_STATUSES = ['draft', 'in_review'];
 const REVIEW_ACTIONS = ['approved', 'requested_changes', 'rejected'];
@@ -74,16 +75,27 @@ async function updateRule(req, res) {
 // possibly-unsaved edit), falling back to the rule's saved query. Never
 // persists anything — see rulePreviewService.
 async function previewRule(req, res) {
+  let rule;
   try {
-    const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    rule = await Rule.getById(req.params.id);
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ error: 'Could not load the rule' });
+  }
+  if (!rule) return res.status(404).json({ error: 'Rule not found' });
 
+  try {
     const sqlQuery = req.body.sqlQuery || rule.sql_query;
     const result = await runPreview(sqlQuery);
     res.json(result);
   } catch (err) {
-    // A validation/query failure here is a 400 (bad input), not a server bug.
-    res.status(400).json({ error: err.message });
+    // SandboxError carries the right status: 400 when the query itself was
+    // rejected, 503 when the sandbox couldn't run it. Its message is safe to show.
+    if (err instanceof SandboxError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    console.error(err);
+    res.status(500).json({ error: 'Preview failed unexpectedly' });
   }
 }
 

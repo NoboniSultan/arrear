@@ -6,6 +6,13 @@ require('dotenv').config();
 
 const TEST_DB_NAME = 'arrear_test';
 
+// The login the tests use for the rule-preview sandbox (server/services/sqlSandbox.js).
+// A test-only role and password, like CI's own `arrear` password: it can read only
+// what arrear_readonly allows, in test databases. It's a different name from the
+// dev login (arrear_sandbox), so a test run never resets your dev password.
+const SANDBOX_TEST_ROLE = 'arrear_sandbox_test';
+const SANDBOX_TEST_PASSWORD = 'sandbox-test-only';
+
 // Tests drop schemas and TRUNCATE tables. This guard makes it impossible for
 // a wrong .env (or a typo) to point that at arrear_dev or the hosted Neon DB.
 function assertTestDatabaseName(name) {
@@ -26,6 +33,17 @@ function testDbConfig({ database = TEST_DB_NAME } = {}) {
     port: Number(process.env.DB_PORT) || 5432,
     user: process.env.DB_USER || undefined,
     password: process.env.DB_PASSWORD || undefined,
+    database,
+  };
+}
+
+// Sandbox login settings for the test DB. Never built from SANDBOX_DATABASE_URL.
+function sandboxTestDbConfig({ database = TEST_DB_NAME } = {}) {
+  return {
+    host: process.env.DB_HOST || 'localhost',
+    port: Number(process.env.DB_PORT) || 5432,
+    user: SANDBOX_TEST_ROLE,
+    password: SANDBOX_TEST_PASSWORD,
     database,
   };
 }
@@ -68,8 +86,11 @@ async function dropDatabase(name) {
 
 module.exports = {
   TEST_DB_NAME,
+  SANDBOX_TEST_ROLE,
+  SANDBOX_TEST_PASSWORD,
   assertTestDatabaseName,
   testDbConfig,
+  sandboxTestDbConfig,
   ensureDatabase,
   recreateDatabase,
   dropDatabase,

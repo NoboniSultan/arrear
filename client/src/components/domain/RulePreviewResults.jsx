@@ -7,10 +7,13 @@ export function RulePreviewResults({ result, error, loading }) {
   }
 
   if (error) {
+    // 4xx: the query itself was rejected (fix the SQL). 5xx: the preview
+    // sandbox couldn't run it right now (try again later).
+    const unavailable = error.status >= 500;
     return (
       <div className={styles.error}>
-        <div className="mono-label">Preview rejected</div>
-        <p>{error}</p>
+        <div className="mono-label">{unavailable ? 'Preview unavailable' : 'Preview rejected'}</div>
+        <p>{error.message}</p>
       </div>
     );
   }

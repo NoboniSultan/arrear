@@ -105,6 +105,60 @@ deliberately does not provision a Render Postgres instance for this reason.
 
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
+### Rule preview's read-only login (do this once, after migrations have run)
+
+Rule preview runs analysts' SQL, so it connects to Neon as its own login role
+that can read only two tables (`flagged_items`, `programs`), never as the app's
+owner role. Migration 002 already created the password-less group role
+`arrear_readonly` that defines what may be read; you create the login that joins
+it. (It isn't a migration because a login has a password, and passwords never
+go in the repo.) Until you do this, the app works normally but previews show
+"unavailable" (503). That's the safe failure: no preview rather than one with
+full access.
+
+6. In the Neon **SQL Editor**, connected as your owner role, run this. Use any
+   long random placeholder for the password (for example from
+   `openssl rand -base64 24`); you'll replace it in the next step.
+   ```sql
+   CREATE ROLE arrear_sandbox LOGIN PASSWORD '<long random placeholder>'
+     NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT CONNECTION LIMIT 4;
+   ALTER ROLE arrear_sandbox SET statement_timeout = '10s';
+   ALTER ROLE arrear_sandbox SET idle_in_transaction_session_timeout = '15s';
+   ALTER ROLE arrear_sandbox SET default_transaction_read_only = on;
+   GRANT arrear_readonly TO arrear_sandbox;
+   ```
+7. In the Neon **Console** → **Roles** → `arrear_sandbox` → **Reset password**.
+   Neon can record the text of SQL statements (including the `PASSWORD` above)
+   in its query statistics, so the real password should only come from the
+   Console. Then click **Connect**, pick the `arrear_sandbox` role, turn
+   **connection pooling off**, and copy the string. Its host must **not**
+   contain `-pooler`; the app refuses pooled sandbox URLs. This string is your
+   `SANDBOX_DATABASE_URL` (Part 2).
+
+**Check before moving on:** connect with that string and run:
+- `SELECT * FROM users;` → `permission denied for table users`
+- `SELECT count(*) FROM flagged_items;` → 20
+- `SHOW statement_timeout;` → `10s`
+
+**Don't** create `arrear_readonly` yourself (in the Console or by hand); the
+migration owns it. If a migration ever fails with "arrear_readonly has LOGIN or
+admin attributes" or "is a member of another role", someone changed that role
+by hand. Undo it as the owner role (`ALTER ROLE arrear_readonly NOLOGIN;` or
+`REVOKE <role> FROM arrear_readonly;`) and redeploy. If
+`GRANT arrear_readonly TO arrear_sandbox` fails with "permission denied to grant
+role", `arrear_readonly` was created earlier by a different role, which holds
+the right to grant it. Have that role (or the Neon owner role that created it)
+run `GRANT arrear_readonly TO arrear_sandbox;` itself, or run
+`GRANT arrear_readonly TO <your owner role> WITH ADMIN OPTION;` once and then
+repeat step 6. Don't drop `arrear_readonly`: it holds the migration's grants, and
+a redeploy will not re-run migration 002 (it's already recorded as applied). If
+you really need to rebuild it, run from your machine, with your Neon
+`DATABASE_URL`, `npm run migrate:down` (which undoes only 002 while it is the
+latest migration), then drop the role as its creator, then `npm run migrate:up`.
+
+**Rotating the password later:** create `arrear_sandbox_2` the same way, swap
+`SANDBOX_DATABASE_URL` in Render, redeploy, then `DROP ROLE arrear_sandbox;`.
+
 ---
 
 ## Part 2: Backend — Render (free tier)
@@ -124,6 +178,9 @@ Don't add a Render Postgres database when Render prompts you to — this repo's
    `render.yaml` at the repo root.
 4. When prompted, fill in the environment variables marked for manual entry:
    - `DATABASE_URL` — the Neon connection string from Part 1
+   - `SANDBOX_DATABASE_URL` — the `arrear_sandbox` direct (non-pooler)
+     connection string from Part 1, step 7. Optional at first: without it the
+     app runs and only rule preview is unavailable.
    - `OLLAMA_URL` — **read Part 5 below before filling this in** — there are
      real limitations here worth understanding first
    - `ALLOWED_ORIGIN` — leave blank/placeholder for now; you'll come back
@@ -131,8 +188,12 @@ Don't add a Render Postgres database when Render prompts you to — this repo's
    - `SESSION_SECRET` and `NODE_ENV` are handled automatically by
      `render.yaml` (Render generates a random secret; `NODE_ENV` is
      hardcoded to `production`) — nothing to fill in for those two.
-5. Deploy. Render builds with `npm install` and starts with `npm start`,
-   using this repo's existing root `package.json` scripts.
+5. Deploy. Render builds with `npm install` and starts with
+   `npm run migrate:up && npm start` (see `render.yaml`), so pending
+   migrations run before the app starts. If this service was created in the
+   dashboard rather than from the Blueprint, set that start command there.
+   The startup log says either `Rule preview sandbox: neondb on <host> as
+   arrear_sandbox` or that the sandbox is not configured, and why.
 
 **Check before moving on:** visit `https://<your-service>.onrender.com/api/health`
 — should return `{"status":"ok"}`. If the service had been idle, expect this

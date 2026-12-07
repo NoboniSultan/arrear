@@ -49,7 +49,7 @@ export function RuleEditor({ rule, onSaved }) {
       const result = await previewRule(rule.id, sqlQuery);
       setPreviewResult(result);
     } catch (err) {
-      setPreviewError(err.message);
+      setPreviewError({ message: err.message, status: err.status });
     } finally {
       setPreviewLoading(false);
     }
@@ -77,7 +77,7 @@ export function RuleEditor({ rule, onSaved }) {
             disabled={!isEditable}
           />
           <span className={styles.caption}>
-            Preview runs against Arrear's own database — there's no Epic Clarity connection configured yet.
+            Preview reads only approved tables, returns at most 50 rows (1 MB), and stops after 5 seconds.
           </span>
         </label>
       </div>

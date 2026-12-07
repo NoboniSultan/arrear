@@ -23,6 +23,11 @@ services:
       # Neon connection string — see DEPLOY.md Part 2 for how to get this.
       - key: DATABASE_URL
         sync: false
+      # Rule preview's read-only login: Neon's DIRECT (non "-pooler") connection
+      # string for arrear_sandbox. See DEPLOY.md Part 1. Without it the app
+      # runs and only rule preview returns 503.
+      - key: SANDBOX_DATABASE_URL
+        sync: false
       # Render generates a random value for you at Blueprint creation time.
       - key: SESSION_SECRET
         generateValue: true
