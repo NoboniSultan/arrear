@@ -4,8 +4,9 @@
 // long as the HTTP request is open. If the browser aborts a request, the
 // response closes at once but the query keeps running for up to its time
 // limit; releasing on response close would let someone abort and resend in a
-// loop and have many queries running while the limit says "1". The controller
-// takes the slot and releases it in a `finally`, so it is always freed.
+// loop and have many queries running while the limit says "1".
+// middleware/previewLimits.js takes the slot; the controller releases it in a
+// `finally` once the database work ends, so it is always freed.
 //
 // State lives in this process's memory: it resets on restart, and separate
 // server instances would each count separately (fine for one Render instance).

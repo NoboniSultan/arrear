@@ -11,9 +11,11 @@ const require = createRequire(import.meta.url);
 const { pool, resetDb, createUser, loginAs, createProgram } = require('../helpers/server.cjs');
 const { endDefaultSandbox } = require('../../server/services/sqlSandbox.js');
 const { perMinuteLimit } = require('../../server/middleware/previewLimits.js');
+const { previewSlots } = require('../../server/services/previewSlots.js');
 
 let rule;
 let agent;
+let user;
 
 // The database is reset once for the whole file (not per test), so ids never
 // repeat and every test's fresh user starts with an empty limit.
@@ -26,7 +28,8 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  agent = await loginAs(await createUser({ role: 'analyst' }));
+  user = await createUser({ role: 'analyst' });
+  agent = await loginAs(user);
 });
 
 afterAll(async () => {
@@ -84,6 +87,31 @@ describe('one preview running at a time', () => {
     expect((await preview('SELECT 1 AS ok')).status).toBe(200);
     expect((await preview('SELECT 1 AS ok')).status).toBe(200);
     expect((await preview('SELECT 1 AS ok')).status).toBe(429);
+  });
+
+  it('refuses the second of two requests sent at the same moment, before it is counted', async () => {
+    // No pause between them: the slot is taken before anything awaits, so
+    // exactly one gets through, and the refused one never reaches the limiter.
+    const [a, b] = await Promise.all([preview('SELECT pg_sleep(0.5) AS s'), preview('SELECT pg_sleep(0.5) AS s')]);
+    const statuses = [a.status, b.status].sort();
+    expect(statuses).toEqual([200, 429]);
+    const refused = a.status === 429 ? a : b;
+    expect(refused.body.error).toMatch(/already running/);
+    expect(refused.headers['ratelimit-remaining']).toBeUndefined();
+
+    // Only the one that ran was counted: 2 of 3 left.
+    expect((await preview('SELECT 1 AS ok')).status).toBe(200);
+    expect((await preview('SELECT 1 AS ok')).status).toBe(200);
+    expect((await preview('SELECT 1 AS ok')).status).toBe(429);
+  });
+
+  it('frees the slot when the request ends before any database work', async () => {
+    expect((await agent.post('/api/rules/999999/preview').send({ sqlQuery: 'SELECT 1' })).status).toBe(404);
+    expect(previewSlots.isFull(user.id)).toBe(false);
+
+    for (let i = 0; i < 3; i += 1) await preview('SELECT 1 AS ok');
+    expect((await preview('SELECT 1 AS ok')).body.error).toMatch(/Too many previews/);
+    expect(previewSlots.isFull(user.id)).toBe(false);
   });
 
   it('frees the slot after a rejected query and after a sandbox failure', async () => {
