@@ -278,7 +278,7 @@ preview should not wait for Week 9.
 - Item detail runs a window function over the whole `flagged_items` table on every view, just to compute "position N of M" (`flaggedItem.js:148`).
 - The Ollama `fetch` has no timeout, and the 502 response returns `err.message` to the client (`reportController.js:39`). LLM output isn't stored, so there's no record of what text a reviewer saw.
 - UI language "Approve & submit" plus a `submitted` status implies claim submission. 2.0 forbids submission, so rename the status (e.g. `approved_for_submission`) to keep the meaning honest.
-- Repo weight: `Healthcare revenue recovery tool.zip` (2.6 MB) duplicates `export/*.png`. `Arrear Wireframes.html` is 534 KB. Consider removing the zip.
+- Repo weight: `Healthcare revenue recovery tool.zip` (2.6 MB) duplicates `export/*.png`. `Arrear Wireframes.html` is 534 KB. Consider removing the zip. *(Done 2026-12-07, D12: zip removed and `*.zip` ignored. It remains in git history and the `v1.0-prototype` tag.)*
 - README describes Epic/Clarity scanning and scheduled rules as if they exist. Update it in Week 11 to describe what actually runs.
 
 ### 6.6 What's already good (keep doing this)
@@ -305,4 +305,4 @@ TLS verification stays on. `.env` is gitignored. Comments explain *why*, not *wh
 8. **Roles:** do owner/analyst/reviewer/viewer map onto the existing two roles (owner = owner, analyst = analyst + reviewer?), or is reviewer a separate seat from day one?
 9. **Fix S1–S2 and C1 now** (small, isolated PRs before Week 2 schema work), or fold them into Week 10?
 10. **`recovery_summary`:** derive it from findings, or keep it as an "imported reporting rollup" with a label in the UI?
-11. **Repo cleanup:** OK to delete the 2.6 MB zip that duplicates `export/`?
+11. **Repo cleanup:** OK to delete the 2.6 MB zip that duplicates `export/`? *(Done 2026-12-07.)*
