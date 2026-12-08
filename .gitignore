@@ -10,3 +10,7 @@ build/
 
 *.log
 .DS_Store
+
+# Archives. Files belong in the repo unzipped; a zip once duplicated export/ (D12).
+# If you really need one, force-add it: git add -f <file>.zip
+*.zip

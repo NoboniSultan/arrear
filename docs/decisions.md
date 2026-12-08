@@ -197,3 +197,7 @@ numbers don't trace to any finding.
 
 **Decision.** Delete it. It contains exactly the four PNGs already in `export/`, and it stays
 available in git history and the `v1.0-prototype` tag.
+
+**Implemented 2026-12-07 (`chore/remove-zip`).** Verified first that all four PNGs match
+`export/` byte for byte (SHA-256). `*.zip` is now in `.gitignore`. History was deliberately not
+rewritten: the 2.6 MB stays in old commits, which keeps the tag and every commit id intact.
