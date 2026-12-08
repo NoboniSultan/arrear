@@ -75,15 +75,25 @@ async function updateRule(req, res) {
 // possibly-unsaved edit), falling back to the rule's saved query. Never
 // persists anything — see rulePreviewService.
 async function previewRule(req, res) {
+  // Taken by middleware/previewLimits.js takePreviewSlot.
+  const slot = res.locals.previewSlot;
+
   let rule;
   try {
     rule = await Rule.getById(req.params.id);
   } catch (err) {
     console.error(err);
+    slot.release();
     return res.status(500).json({ error: 'Could not load the rule' });
   }
-  if (!rule) return res.status(404).json({ error: 'Rule not found' });
+  if (!rule) {
+    slot.release();
+    return res.status(404).json({ error: 'Rule not found' });
+  }
 
+  // From here the slot is held until the database work ends, even if the
+  // client disconnects first (see services/previewSlots.js).
+  slot.workStarted = true;
   try {
     const sqlQuery = req.body.sqlQuery || rule.sql_query;
     const result = await runPreview(sqlQuery);
@@ -96,6 +106,8 @@ async function previewRule(req, res) {
     }
     console.error(err);
     res.status(500).json({ error: 'Preview failed unexpectedly' });
+  } finally {
+    slot.release();
   }
 }
 

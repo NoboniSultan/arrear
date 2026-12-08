@@ -164,7 +164,8 @@ Postgres, limits every server message to 2 MB on the wire (an oversized error me
 otherwise crash Node), and destroys the connection afterwards. We chose a separate LOGIN role over
 `SET ROLE` on the app connection (escapable with `set_config('role','none',true)`, which we
 verified leaks password hashes) and over a SECURITY DEFINER wrapper (fails open if misused).
-Per-user rate limits and the CSRF header are separate follow-up PRs.
+Per-user preview limits followed on 2026-12-07 (20 per minute, one running at a time); the
+CSRF header is a separate follow-up PR.
 
 ## D10: Testing: Vitest + Supertest + real Postgres; pytest
 
