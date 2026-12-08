@@ -8,7 +8,10 @@ const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
+    // X-Arrear-CSRF: the API refuses any request that changes data without it
+    // (server/middleware/requireCsrfHeader.js). Another site's form can't send
+    // a custom header, which is the point.
+    headers: { 'Content-Type': 'application/json', 'X-Arrear-CSRF': '1' },
     // The backend uses cookie-based sessions (see server/config/session.js)
     // rather than a bearer token, so every request must send credentials —
     // otherwise the session cookie never reaches the server and every

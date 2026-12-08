@@ -35,6 +35,8 @@ Revenue Intelligence, AI Analyst.
   `server/services/sqlSandbox.js`: sandbox login role, READ ONLY, `SET LOCAL statement_timeout`,
   cursor + row/byte cap, server message size limit, connection destroyed. Never on the app pool. Any GRANT to
   `arrear_readonly` is a security change.
+- Every request that changes data needs the `X-Arrear-CSRF: 1` header (`server/middleware/requireCsrfHeader.js`).
+  Never add a GET route with side effects, and never loosen CORS to a wildcard or reflected origin.
 - Audit logs are append-only. Actors are recorded from the session (`req.user`), never from the request body.
 
 ## Working rules
