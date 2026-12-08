@@ -164,8 +164,16 @@ Postgres, limits every server message to 2 MB on the wire (an oversized error me
 otherwise crash Node), and destroys the connection afterwards. We chose a separate LOGIN role over
 `SET ROLE` on the app connection (escapable with `set_config('role','none',true)`, which we
 verified leaks password hashes) and over a SECURITY DEFINER wrapper (fails open if misused).
-Per-user preview limits followed on 2026-12-07 (20 per minute, one running at a time); the
-CSRF header is a separate follow-up PR.
+Per-user preview limits followed on 2026-12-07 (20 per minute, one running at a time).
+
+**Implemented 2026-12-07 (CSRF half, `fix/csrf-header`).** Every POST/PUT/PATCH/DELETE must
+carry `X-Arrear-CSRF: 1` or gets 403 (`server/middleware/requireCsrfHeader.js`, mounted
+before every route, so login and logout are covered and new routes are covered
+automatically). An HTML form can't set a custom header, and cross-site JavaScript that tries
+triggers a CORS preflight the API only approves for `ALLOWED_ORIGIN`. We chose a header over a
+per-session CSRF token (extra state, no extra protection for a JSON-only API behind a
+preflight) and left `Origin` checking for later. It depends on CORS never allowing a wildcard
+or reflected origin, and on GET routes never changing data.
 
 ## D10: Testing: Vitest + Supertest + real Postgres; pytest
 

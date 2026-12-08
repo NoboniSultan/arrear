@@ -12,6 +12,10 @@ const pool = require('../../server/config/db');
 const { hashPassword } = require('../../server/services/authService');
 const { assertTestDatabaseName } = require('./testDb.cjs');
 const { MIGRATIONS_TABLE } = require('../../db/migrate');
+const { CSRF_HEADER, CSRF_HEADER_VALUE } = require('../../server/middleware/requireCsrfHeader');
+
+// What the real frontend sends on every request (client/src/services/api.js).
+const CSRF_HEADERS = { [CSRF_HEADER]: CSRF_HEADER_VALUE };
 
 const DEFAULT_PASSWORD = 'correct-horse-battery-staple';
 
@@ -49,9 +53,10 @@ async function createUser({ role = 'analyst', isActive = true, password = DEFAUL
   return { ...rows[0], password };
 }
 
-// Returns a Supertest agent that keeps the session cookie between requests.
+// Returns a Supertest agent that keeps the session cookie between requests
+// and, like the real frontend, sends the CSRF header on every request.
 async function loginAs(user) {
-  const agent = request.agent(app);
+  const agent = request.agent(app).set(CSRF_HEADERS);
   const res = await agent.post('/api/auth/login').send({ email: user.email, password: user.password });
   if (res.status !== 200) {
     throw new Error(`loginAs(${user.email}) failed with ${res.status}: ${JSON.stringify(res.body)}`);
@@ -67,4 +72,4 @@ async function createProgram({ name = 'MIPS', fullName = 'Merit-based Incentive 
   return rows[0];
 }
 
-module.exports = { app, pool, request, resetDb, createUser, loginAs, createProgram, DEFAULT_PASSWORD };
+module.exports = { app, pool, request, resetDb, createUser, loginAs, createProgram, DEFAULT_PASSWORD, CSRF_HEADERS };

@@ -7,6 +7,7 @@ const cors = require('cors');
 
 const { sessionMiddleware } = require('./config/session');
 const requireAuth = require('./middleware/requireAuth');
+const { requireCsrfHeader, CSRF_HEADER } = require('./middleware/requireCsrfHeader');
 
 const authRouter = require('./routes/auth');
 const flaggedItemsRouter = require('./routes/flaggedItems');
@@ -39,9 +40,21 @@ app.use(helmet());
 // credentialed requests is also rejected by browsers, but the real reason
 // is that this API sits behind session cookies and must not honor requests
 // from arbitrary origins.
+//
+// allowedHeaders is listed explicitly (the default echoes back whatever the
+// browser asks for). The CSRF header must be on it, or the frontend's own
+// requests would fail their preflight.
 if (process.env.ALLOWED_ORIGIN) {
-  app.use(cors({ origin: process.env.ALLOWED_ORIGIN, credentials: true }));
+  app.use(cors({
+    origin: process.env.ALLOWED_ORIGIN,
+    credentials: true,
+    allowedHeaders: ['Content-Type', CSRF_HEADER],
+  }));
 }
+
+// Every POST/PUT/PATCH/DELETE needs the X-Arrear-CSRF header (see
+// middleware/requireCsrfHeader.js). Before every route, including /api/auth.
+app.use(requireCsrfHeader);
 
 app.use(express.json());
 app.use(sessionMiddleware);
