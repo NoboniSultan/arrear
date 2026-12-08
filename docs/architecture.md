@@ -228,8 +228,11 @@ preview should not wait for Week 9.
 >
 > **Residual risks, accepted for the demo:**
 > - Within the 5 s window, a preview can still burn resources (memory, WAL via
->   `pg_logical_emit_message`) or cancel other previews by the same role. Per-user rate limits
->   are the next PR.
+>   `pg_logical_emit_message`) or cancel other previews by the same role. Since 2026-12-07 each
+>   user gets at most 20 previews a minute and one running at a time
+>   (`middleware/previewLimits.js`, `services/previewSlots.js`). The running slot is held until
+>   the database work ends, so aborting and resending can't stack queries. The counts live in
+>   memory: they reset on restart and wouldn't be shared across several server instances.
 > - Catalog metadata (table and column names) is readable; values are not.
 > - No `organization_id` scoping.
 > - The function allowlist, column allowlists and the SQLGlot parser are still Week 9 (D7). S4/S5

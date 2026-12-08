@@ -4,6 +4,7 @@ const RuleReview = require('../models/ruleReview');
 const { previewRule: runPreview } = require('../services/rulePreviewService');
 const { isReadOnlyQuery } = require('../services/sqlValidationService');
 const { SandboxError } = require('../services/sqlSandbox');
+const { previewSlots, PREVIEW_ALREADY_RUNNING } = require('../services/previewSlots');
 
 const EDITABLE_STATUSES = ['draft', 'in_review'];
 const REVIEW_ACTIONS = ['approved', 'requested_changes', 'rejected'];
@@ -84,6 +85,11 @@ async function previewRule(req, res) {
   }
   if (!rule) return res.status(404).json({ error: 'Rule not found' });
 
+  // Held until the database work ends, even if the client disconnects first
+  // (see services/previewSlots.js).
+  const releaseSlot = previewSlots.acquire(req.user.id);
+  if (!releaseSlot) return res.status(429).json({ error: PREVIEW_ALREADY_RUNNING });
+
   try {
     const sqlQuery = req.body.sqlQuery || rule.sql_query;
     const result = await runPreview(sqlQuery);
@@ -96,6 +102,8 @@ async function previewRule(req, res) {
     }
     console.error(err);
     res.status(500).json({ error: 'Preview failed unexpectedly' });
+  } finally {
+    releaseSlot();
   }
 }
 

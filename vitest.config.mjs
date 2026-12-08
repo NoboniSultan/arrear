@@ -26,6 +26,10 @@ export default defineConfig({
       SANDBOX_DATABASE_URL: '',
       DB_SANDBOX_USER: SANDBOX_TEST_ROLE,
       DB_SANDBOX_PASSWORD: SANDBOX_TEST_PASSWORD,
+      // resetDb restarts ids, so the same user id repeats across tests in a
+      // file; the default of 20/min would trip mid-file. previewLimits.test.js
+      // sets its own low limit.
+      PREVIEW_RATE_LIMIT_PER_MINUTE: '1000',
     },
     // Every test file shares one database, so files run one at a time. Each
     // file still gets its own process (fresh module cache, pool, rate limiter).
