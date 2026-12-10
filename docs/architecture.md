@@ -279,6 +279,15 @@ preview should not wait for Week 9.
 - The Ollama `fetch` has no timeout, and the 502 response returns `err.message` to the client (`reportController.js:39`). LLM output isn't stored, so there's no record of what text a reviewer saw.
 - UI language "Approve & submit" plus a `submitted` status implies claim submission. 2.0 forbids submission, so rename the status (e.g. `approved_for_submission`) to keep the meaning honest.
 - Repo weight: `Healthcare revenue recovery tool.zip` (2.6 MB) duplicates `export/*.png`. `Arrear Wireframes.html` is 534 KB. Consider removing the zip. *(Done 2026-12-07, D12: zip removed and `*.zip` ignored. It remains in git history and the `v1.0-prototype` tag.)*
+- Dependency advisories. *(2026-12-10, `chore/npm-audit-fix`: the server is at 0 vulnerabilities after lockfile-only updates.)*
+  The client still has two groups that need major upgrades, each to be done as its own PR:
+  - **`react-router` 6 → 7.** It has 4 advisories, one of them high (a ReDoS in route matching), and React Router 6 gets no patches. Low risk here, because:
+    - there's no SSR and there are no redirect loaders;
+    - `matchPath` isn't called directly;
+    - the post-login `navigate` only uses history state.
+  - **`vite` 5 → 6+**, which also brings a fixed `esbuild`. These are dev-server-only issues and aren't in the deployed bundle.
+
+  CI doesn't build or test the client, so each upgrade needs `npm run build` and a manual click-through.
 - README describes Epic/Clarity scanning and scheduled rules as if they exist. Update it in Week 11 to describe what actually runs.
 
 ### 6.6 What's already good (keep doing this)
