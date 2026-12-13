@@ -102,6 +102,33 @@ deliberately does not provision a Render Postgres instance for this reason.
    DATABASE_URL="<paste your Neon connection string>" node db/createUser.js \
      --email you@example.com --password "a real password" --name "Your Name" --role owner
    ```
+   The account joins the `demo` organization that migration 003 creates. While
+   it's the only active organization, `--org` can be left out.
+
+**Upgrading an existing deployment to migration 003 (organizations):** existing
+accounts move into the `demo` organization with the role they had. Everyone is
+logged out once and logs in again. Older sessions don't say which
+organization they belong to, and the organization is only ever chosen at
+login. From then on, roles and lockouts live in `organization_memberships`
+(`role`, `is_active`) and `organizations.is_active`. **`users.role` no longer
+controls anything**, so demote people by updating their membership.
+
+Rolling the code back still runs, because `users.role` is kept (deprecated)
+and `npm run migrate:up` leaves 003 in place. But older code reads only
+`users.role` and `users.is_active`. Any demotion or lockout made through
+memberships after the upgrade would be undone. And because `createUser` no
+longer writes `users.role`, accounts created after the upgrade (owners too)
+would show up as `analyst`. Before rolling the code back, copy memberships onto
+`users` in the Neon SQL Editor (this assumes `demo` is the only organization,
+which is all this version can create):
+```sql
+UPDATE users u SET role = m.role FROM organization_memberships m WHERE m.user_id = u.id;
+UPDATE users u SET is_active = false
+ WHERE NOT EXISTS (SELECT 1 FROM organization_memberships m
+                     JOIN organizations o ON o.id = m.organization_id
+                    WHERE m.user_id = u.id AND m.is_active AND o.is_active);
+```
+The second statement can't be undone automatically, so note who it changes.
 
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
@@ -135,6 +162,17 @@ full access.
    contain `-pooler`; the app refuses pooled sandbox URLs. This string is your
    `SANDBOX_DATABASE_URL` (Part 2).
 
+If previews later say "unavailable" and the Render log says the sandbox login
+"can also read" something, the guard found a readable relation outside the
+allowlist. It names the relation. An extension that grants SELECT to PUBLIC
+(for example `pg_stat_statements`) does this. Either don't install it in this
+database, or, as the owner role, run `REVOKE SELECT ON <schema>.<view> FROM
+PUBLIC` for each relation the log names (for `pg_stat_statements`, both
+`pg_stat_statements` and `pg_stat_statements_info`). Moving the extension to
+another schema doesn't help: the guard counts any SELECT grant, whether or not
+the login can reach the schema. Never widen the allowlist to make the error go
+away.
+
 **Check before moving on:** connect with that string and run:
 - `SELECT * FROM users;` → `permission denied for table users`
 - `SELECT count(*) FROM flagged_items;` → 20
@@ -151,10 +189,13 @@ the right to grant it. Have that role (or the Neon owner role that created it)
 run `GRANT arrear_readonly TO arrear_sandbox;` itself, or run
 `GRANT arrear_readonly TO <your owner role> WITH ADMIN OPTION;` once and then
 repeat step 6. Don't drop `arrear_readonly`: it holds the migration's grants, and
-a redeploy will not re-run migration 002 (it's already recorded as applied). If
-you really need to rebuild it, run from your machine, with your Neon
-`DATABASE_URL`, `npm run migrate:down` (which undoes only 002 while it is the
-latest migration), then drop the role as its creator, then `npm run migrate:up`.
+a redeploy will not re-run migration 002 (it's already recorded as applied).
+Don't try to rebuild it by rolling migrations back on production either:
+- `npm run migrate:down` undoes only the newest migration, which is no longer 002;
+- rolling back 003 is refused once organizations hold data that a rollback would lose.
+
+If the role really has to be rebuilt, fix it forward with a new migration that
+re-creates the role and repeats 002's grants.
 
 **Rotating the password later:** create `arrear_sandbox_2` the same way, swap
 `SANDBOX_DATABASE_URL` in Render, redeploy, then `DROP ROLE arrear_sandbox;`.

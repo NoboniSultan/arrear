@@ -87,6 +87,11 @@ migrations, linting, CI.
  PostgreSQL (single DB, single pool, one role with full read/write)
 ```
 
+*(2026-12-13, D8: `GET /api/auth/me` now goes through `requireAuth`, which loads
+`req.user`, `req.membership` and `req.organization` on every request. It destroys the
+session with a 401 if any of them is inactive or the session has no `organizationId`.
+Login and logout stay public.)*
+
 ### 3.2 Domain lifecycle (how a finding moves today)
 
 ```
@@ -135,8 +140,10 @@ from `db/schema.sql` (`CREATE TABLE IF NOT EXISTS`, no migrations).
 | `review_log` | Review actions per finding | `reviewer` text, `action` free text (no CHECK) |
 | `recovery_summary` | Monthly rollup per program | Seeded independently of `flagged_items` |
 
-**Missing compared with the spec (§8):** `organizations`, `organization_memberships`,
-`data_sources`, `datasets`, `import_jobs`, `patients`, `encounters`, `conditions`,
+*(2026-12-13, migration 003: `organizations` and `organization_memberships` exist, and
+`users.role` is deprecated in favour of `organization_memberships.role`. See D8.)*
+
+**Missing compared with the spec (§8):** `data_sources`, `datasets`, `import_jobs`, `patients`, `encounters`, `conditions`,
 `observations`, `procedures`, `medications`, `claims`, and evidence links to source records.
 
 ---
@@ -168,7 +175,7 @@ from `db/schema.sql` (`CREATE TABLE IF NOT EXISTS`, no migrations).
 | `rule_reviews` + `review_log` | Both are "reviewer + action + notes on an entity". A single `reviews` table with `entity_type` would serve rules and findings. |
 | `programs.rules_version` + `rule_set_changes` + `flagged_items.rule_set_version` | Duplicate versioning concepts that predate `rules`/`rule_versions`. Drop them in favour of `rule_versions`. |
 | Actor columns (`created_by`, `reviewer`, `author`, `assignee`, `finalized_by`) | Store `user_id` FKs. Free-text names can't be joined, and they break if a name changes. |
-| `users.role` | Move roles to `organization_memberships.role` (owner/analyst/reviewer/viewer). |
+| `users.role` | Move roles to `organization_memberships.role` (owner/analyst/reviewer/viewer). *(Part 1 done 2026-12-13, migration 003 / D8. Only owner and analyst exist so far; reviewer/viewer and dropping the column come later.)* |
 | Rule format | Today a rule is raw SQL over app tables. Care-gap and revenue rules need a defined runner contract: inputs (dataset, org, period), required output columns (patient id, evidence ids), and a runner that writes findings inside a transaction. |
 | `recovery_summary` | Derive it from findings + reviews, or clearly label it as an imported reporting table. |
 | `sqlValidationService` | Keep it as a fast first-pass UX check. Real enforcement moves to SQLGlot parsing + allowlist + read-only role + `statement_timeout` (see §6.1). |
@@ -208,8 +215,10 @@ preview should not wait for Week 9.
 > 1. A separate LOGIN role (`arrear_sandbox` in production) whose only privileges come from the
 >    group role `arrear_readonly` (migration 002): SELECT on `flagged_items` and `programs`.
 >    Auth tables, sequences and file functions are denied by Postgres.
-> 2. A guard query that refuses to run if the login is over-privileged, including any
->    column-level grant on `users`, `session` or `login_attempts`.
+> 2. A guard query that refuses to run if the login is over-privileged. Since 2026-12-13 it
+>    refuses if the login can read *any* table, view or foreign table outside the allowlist
+>    (`READONLY_TABLES`: `flagged_items`, `programs`), even through a column-level or PUBLIC
+>    grant, or holds any privilege on a sequence. Before that it checked only `users`, `session` and `login_attempts`.
 > 3. `BEGIN READ ONLY` and `SET LOCAL statement_timeout` (5 s).
 > 4. `DECLARE … CURSOR FOR <sql>` over the extended protocol: one statement only, SELECT/VALUES
 >    only, and nothing appended after the analyst's text.

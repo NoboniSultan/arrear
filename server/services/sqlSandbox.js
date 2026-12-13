@@ -11,7 +11,8 @@
 //    Its only privileges come from arrear_readonly (migration 002): SELECT on
 //    allowlisted tables.
 // 2. A guard query refuses to run if that login turns out to be over-privileged
-//    (superuser, a member of any other role, or able to read users).
+//    (superuser, a member of any other role, or able to read any table outside
+//    the allowlist).
 // 3. BEGIN READ ONLY. Load-bearing, not a nicety: without it even the sandbox
 //    role can write large objects and change its own settings.
 // 4. SET LOCAL statement_timeout. The analyst can't turn it off for the
@@ -39,6 +40,10 @@ const { getSandboxConnectionConfig, describeConnection } = require('../config/db
 const { MessageTooLargeError, guardedClientClass, parseJsonExact } = require('./sqlSandboxGuards');
 
 const READONLY_GROUP = 'arrear_readonly';
+// The only tables sandboxed SQL may read: exactly what migration 002 grants
+// arrear_readonly. The guard below and test/server/migrations.test.js both use
+// this list, so widening it is one visible change (and a security change).
+const READONLY_TABLES = Object.freeze(['flagged_items', 'programs']);
 const UNAVAILABLE = 'The query sandbox is unavailable right now. Try again later.';
 
 const DEFAULT_LIMITS = Object.freeze({ rowLimit: 50, timeoutMs: 5000, maxBytes: 1024 * 1024 });
@@ -50,21 +55,43 @@ const MESSAGE_OVERHEAD_BYTES = 64 * 1024;
 // Postgres messages passed to the caller are cut to this length.
 const MAX_ERROR_MESSAGE_CHARS = 500;
 
+// Relations the login can read that are NOT on the allowlist. An allowlist, not
+// a list of forbidden tables: ANY readable table, view, materialized view,
+// foreign table or sequence outside READONLY_TABLES, in any schema but the
+// system catalogs, counts. So a new table such as organization_memberships, or
+// the "session" table connect-pg-simple creates on first use, is covered
+// without anyone remembering to add it. Sequences count because
+// SELECT last_value FROM users_id_seq reveals how many accounts exist, and
+// USAGE alone reveals the same through pg_sequence_last_value(), so ANY
+// privilege on a sequence is refused.
+// has_any_column_privilege also catches column-level grants such as
+// GRANT SELECT (password_hash) ON users, which has_table_privilege misses, and
+// grants to PUBLIC (an extension's views, for example). The schema test is a
+// regex, not LIKE 'pg\_%', so it can't depend on standard_conforming_strings.
+// `tablesParam` is the placeholder holding READONLY_TABLES.
+const readableOutsideAllowlist = (tablesParam) => `
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+   AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+   AND NOT (n.nspname = 'public' AND c.relname = ANY(${tablesParam}::text[]))
+   AND (has_any_column_privilege(c.oid, 'SELECT')
+        OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'SELECT, USAGE, UPDATE')))`;
+
 // Refuses to run when the login can do more than read the allowlist. MEMBER is
 // transitive, so a group role that later gained SUPERUSER is caught too.
-// has_any_column_privilege also catches column-level grants such as
-// GRANT SELECT (password_hash) ON users, which has_table_privilege misses.
-// to_regclass is NULL for a table that doesn't exist yet (connect-pg-simple
-// creates "session" on first use).
 const GUARD_SQL = `
 SELECT (session_user <> current_user
   OR EXISTS (SELECT 1 FROM pg_roles x
              WHERE pg_has_role(session_user, x.oid, 'MEMBER')
                AND (x.rolsuper OR x.rolcreaterole OR x.rolcreatedb OR x.rolbypassrls OR x.rolreplication
                     OR x.rolname NOT IN (session_user::text, $1)))
-  OR EXISTS (SELECT 1 FROM unnest(ARRAY['public.users', 'public.session', 'public.login_attempts']) AS t(name)
-             WHERE to_regclass(t.name) IS NOT NULL
-               AND has_any_column_privilege(to_regclass(t.name), 'SELECT'))) AS unsafe`;
+  OR EXISTS (SELECT 1 ${readableOutsideAllowlist('$2')})) AS unsafe`;
+
+// Only run after the guard refused, to say why in the server log. Relation
+// names are not secrets, but they still never go to the caller.
+const UNEXPECTED_RELATIONS_SQL = `
+SELECT format('%I.%I', n.nspname, c.relname) AS name ${readableOutsideAllowlist('$1')}
+ ORDER BY 1 LIMIT 20`;
 
 class SandboxError extends Error {
   constructor(status, message, cause) {
@@ -118,6 +145,16 @@ function mapError(err, { timeoutMs, maxBytes }) {
     return logged(new SandboxError(503, UNAVAILABLE, err));
   }
   return new SandboxError(400, truncate(err.message), err);
+}
+
+// For the refusal log line only. Must never turn a refusal into anything else.
+async function describeUnexpectedRelations(client) {
+  try {
+    const { rows } = await client.query(UNEXPECTED_RELATIONS_SQL, [READONLY_TABLES]);
+    return rows.length ? `. It can also read: ${rows.map((r) => r.name).join(', ')}` : '';
+  } catch {
+    return '';
+  }
 }
 
 function logged(sandboxError) {
@@ -179,11 +216,13 @@ function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_M
           `SET LOCAL lock_timeout = 2000; SET LOCAL idle_in_transaction_session_timeout = ${timeoutMs + 5000}`
       );
 
-      const guard = await client.query(GUARD_SQL, [READONLY_GROUP]);
+      const guard = await client.query(GUARD_SQL, [READONLY_GROUP, READONLY_TABLES]);
       if (guard.rows.length !== 1 || guard.rows[0].unsafe !== false) {
         console.error(
           '[sql sandbox] refusing to run: the sandbox login is over-privileged ' +
-            `(it must be a plain LOGIN role whose only membership is ${READONLY_GROUP})`
+            `(it must be a plain LOGIN role whose only membership is ${READONLY_GROUP}, ` +
+            `able to read only ${READONLY_TABLES.join(', ')})` +
+            (await describeUnexpectedRelations(client))
         );
         throw new SandboxError(503, UNAVAILABLE);
       }
@@ -258,4 +297,5 @@ module.exports = {
   SandboxError,
   DEFAULT_LIMITS,
   READONLY_GROUP,
+  READONLY_TABLES,
 };

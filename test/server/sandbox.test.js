@@ -303,6 +303,48 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
     }
   });
 
+  // The guard is an allowlist: any readable relation outside READONLY_TABLES
+  // is refused, including relations nobody thought to name. The server log
+  // names what tripped it, so a refusal in production can be diagnosed.
+  const extraGrants = [
+    ['a whole new table (organizations)', 'GRANT SELECT ON organizations TO {role}',
+      'REVOKE SELECT ON organizations FROM {role}', 'public.organizations'],
+    ['one column of organization_memberships', 'GRANT SELECT (role) ON organization_memberships TO {role}',
+      'REVOKE SELECT (role) ON organization_memberships FROM {role}', 'public.organization_memberships'],
+    ['a sequence (it reveals how many accounts exist)', 'GRANT SELECT ON users_id_seq TO {role}',
+      'REVOKE SELECT ON users_id_seq FROM {role}', 'public.users_id_seq'],
+    // USAGE alone exposes the same number through pg_sequence_last_value().
+    ['a sequence through USAGE only', 'GRANT USAGE ON SEQUENCE users_id_seq TO {role}',
+      'REVOKE USAGE ON SEQUENCE users_id_seq FROM {role}', 'public.users_id_seq'],
+    ['a view in another schema', 'DROP SCHEMA IF EXISTS guard_extra CASCADE; CREATE SCHEMA guard_extra; CREATE VIEW guard_extra.v AS SELECT 1 AS x; ' +
+      'GRANT USAGE ON SCHEMA guard_extra TO {role}; GRANT SELECT ON guard_extra.v TO {role}',
+      'DROP SCHEMA guard_extra CASCADE', 'guard_extra.v'],
+    // Only schemas named pg_* are system schemas; pgx_ must not slip through.
+    ['a table in a schema whose name merely starts with "pg"', 'DROP SCHEMA IF EXISTS pgx_guard CASCADE; CREATE SCHEMA pgx_guard; CREATE TABLE pgx_guard.t (x int); ' +
+      'GRANT USAGE ON SCHEMA pgx_guard TO {role}; GRANT SELECT ON pgx_guard.t TO {role}',
+      'DROP SCHEMA pgx_guard CASCADE', 'pgx_guard.t'],
+    // Extensions can grant SELECT to PUBLIC. Fail closed, but say which view.
+    ['an extension view granted to PUBLIC (pg_stat_statements)', 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements',
+      'DROP EXTENSION pg_stat_statements', 'public.pg_stat_statements'],
+  ];
+  for (const [name, grant, undo, logged] of extraGrants) {
+    it(`refuses to run when the login can read ${name}`, async () => {
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+      await admin.query(grant.replaceAll('{role}', SANDBOX_TEST_ROLE));
+      try {
+        const err = await rejection(sandbox.run('SELECT 1'));
+        expect(err.status).toBe(503);
+        expect(err.message).not.toContain(logged);
+        const log = errorLog.mock.calls.flat().join(' ');
+        expect(log).toMatch(/over-privileged/);
+        expect(log).toContain(`It can also read: ${logged}`);
+      } finally {
+        await admin.query(undo.replaceAll('{role}', SANDBOX_TEST_ROLE));
+      }
+      expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+    });
+  }
+
   it('reports an unreachable database without leaking the host or port', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = createSandbox({ ...sandboxTestDbConfig(), host: '127.0.0.1', port: 9 });

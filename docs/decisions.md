@@ -139,6 +139,26 @@ authored (separation of duties).
 **Why.** Adding roles later means re-auditing every route. Today it's a CHECK constraint and
 middleware arrays. The README already promises a second reviewer, and now the code enforces it.
 
+**Implemented, part 1, 2026-12-13 (`feature/organization-schema`).**
+- **Migration 003** adds `organizations` and `organization_memberships`. It creates the
+  `demo` organization and gives every existing user a membership there with their old role.
+- **Login** opens the user's oldest active membership in an active organization; switching
+  organizations comes later. A user with none gets the same generic 401 as a wrong password.
+- **`requireAuth`** (which `/api/auth/me` also goes through) re-checks the user, the membership
+  and the organization on every request.
+- **`requireRole`** reads `req.membership.role`.
+- **Roles.** The membership role CHECK allows only `owner` and `analyst` for now. `reviewer`
+  and `viewer` will be added together with their per-route permissions, so the database can't
+  hold a role that every route would treat like an analyst.
+- **`users.role`** is kept, deprecated and unread, so the previous build keeps working during
+  a deploy and after a code rollback. Before a code rollback, demotions and lockouts made
+  through memberships must be copied onto `users` (DEPLOY.md). A later migration drops it.
+- **Rollback.** 003's Down refuses to run if rolling back would let back in someone the new
+  model keeps out.
+- **Sandbox.** The sandbox guard now refuses any readable table outside an allowlist, instead
+  of checking three named auth tables.
+- **Next:** `organization_id` on the data tables and org-scoped queries.
+
 ## D9: Fix preview and CSRF holes now
 
 **Decision.** Before the 2.0 schema work, ship small, tested PRs that:
