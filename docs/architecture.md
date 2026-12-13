@@ -87,6 +87,11 @@ migrations, linting, CI.
  PostgreSQL (single DB, single pool, one role with full read/write)
 ```
 
+*(2026-12-13, D8: `GET /api/auth/me` now goes through `requireAuth`, which loads
+`req.user`, `req.membership` and `req.organization` on every request. It destroys the
+session with a 401 if any of them is inactive or the session has no `organizationId`.
+Login and logout stay public.)*
+
 ### 3.2 Domain lifecycle (how a finding moves today)
 
 ```
@@ -211,9 +216,9 @@ preview should not wait for Week 9.
 >    group role `arrear_readonly` (migration 002): SELECT on `flagged_items` and `programs`.
 >    Auth tables, sequences and file functions are denied by Postgres.
 > 2. A guard query that refuses to run if the login is over-privileged. Since 2026-12-13 it
->    refuses if the login can read *any* table, view, sequence or foreign table outside the
->    allowlist (`READONLY_TABLES`: `flagged_items`, `programs`), even through a column-level
->    grant. Before that it checked only `users`, `session` and `login_attempts`.
+>    refuses if the login can read *any* table, view or foreign table outside the allowlist
+>    (`READONLY_TABLES`: `flagged_items`, `programs`), even through a column-level or PUBLIC
+>    grant, or holds any privilege on a sequence. Before that it checked only `users`, `session` and `login_attempts`.
 > 3. `BEGIN READ ONLY` and `SET LOCAL statement_timeout` (5 s).
 > 4. `DECLARE … CURSOR FOR <sql>` over the extended protocol: one statement only, SELECT/VALUES
 >    only, and nothing appended after the analyst's text.

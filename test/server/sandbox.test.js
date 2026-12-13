@@ -313,6 +313,9 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
       'REVOKE SELECT (role) ON organization_memberships FROM {role}', 'public.organization_memberships'],
     ['a sequence (it reveals how many accounts exist)', 'GRANT SELECT ON users_id_seq TO {role}',
       'REVOKE SELECT ON users_id_seq FROM {role}', 'public.users_id_seq'],
+    // USAGE alone exposes the same number through pg_sequence_last_value().
+    ['a sequence through USAGE only', 'GRANT USAGE ON SEQUENCE users_id_seq TO {role}',
+      'REVOKE USAGE ON SEQUENCE users_id_seq FROM {role}', 'public.users_id_seq'],
     ['a view in another schema', 'DROP SCHEMA IF EXISTS guard_extra CASCADE; CREATE SCHEMA guard_extra; CREATE VIEW guard_extra.v AS SELECT 1 AS x; ' +
       'GRANT USAGE ON SCHEMA guard_extra TO {role}; GRANT SELECT ON guard_extra.v TO {role}',
       'DROP SCHEMA guard_extra CASCADE', 'guard_extra.v'],

@@ -61,7 +61,9 @@ const MAX_ERROR_MESSAGE_CHARS = 500;
 // system catalogs, counts. So a new table such as organization_memberships, or
 // the "session" table connect-pg-simple creates on first use, is covered
 // without anyone remembering to add it. Sequences count because
-// SELECT last_value FROM users_id_seq reveals how many accounts exist.
+// SELECT last_value FROM users_id_seq reveals how many accounts exist, and
+// USAGE alone reveals the same through pg_sequence_last_value(), so ANY
+// privilege on a sequence is refused.
 // has_any_column_privilege also catches column-level grants such as
 // GRANT SELECT (password_hash) ON users, which has_table_privilege misses, and
 // grants to PUBLIC (an extension's views, for example). The schema test is a
@@ -72,7 +74,8 @@ const readableOutsideAllowlist = (tablesParam) => `
  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
    AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
    AND NOT (n.nspname = 'public' AND c.relname = ANY(${tablesParam}::text[]))
-   AND has_any_column_privilege(c.oid, 'SELECT')`;
+   AND (has_any_column_privilege(c.oid, 'SELECT')
+        OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'SELECT, USAGE, UPDATE')))`;
 
 // Refuses to run when the login can do more than read the allowlist. MEMBER is
 // transitive, so a group role that later gained SUPERUSER is caught too.

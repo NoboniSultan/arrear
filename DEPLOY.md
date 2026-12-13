@@ -116,9 +116,11 @@ controls anything**, so demote people by updating their membership.
 Rolling the code back still runs, because `users.role` is kept (deprecated)
 and `npm run migrate:up` leaves 003 in place. But older code reads only
 `users.role` and `users.is_active`. Any demotion or lockout made through
-memberships after the upgrade would be undone. Before rolling the code back,
-copy them onto `users` in the Neon SQL Editor (this assumes `demo` is the only
-organization, which is all this version can create):
+memberships after the upgrade would be undone. And because `createUser` no
+longer writes `users.role`, accounts created after the upgrade (owners too)
+would show up as `analyst`. Before rolling the code back, copy memberships onto
+`users` in the Neon SQL Editor (this assumes `demo` is the only organization,
+which is all this version can create):
 ```sql
 UPDATE users u SET role = m.role FROM organization_memberships m WHERE m.user_id = u.id;
 UPDATE users u SET is_active = false
@@ -127,7 +129,6 @@ UPDATE users u SET is_active = false
                     WHERE m.user_id = u.id AND m.is_active AND o.is_active);
 ```
 The second statement can't be undone automatically, so note who it changes.
-Accounts created after the upgrade show up as `analyst` to older code.
 
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
@@ -164,9 +165,13 @@ full access.
 If previews later say "unavailable" and the Render log says the sandbox login
 "can also read" something, the guard found a readable relation outside the
 allowlist. It names the relation. An extension that grants SELECT to PUBLIC
-(for example `pg_stat_statements`) does this. Install such extensions into
-their own schema, or `REVOKE SELECT ON <view> FROM PUBLIC`. Never widen the
-allowlist to make the error go away.
+(for example `pg_stat_statements`) does this. Either don't install it in this
+database, or, as the owner role, run `REVOKE SELECT ON <schema>.<view> FROM
+PUBLIC` for each relation the log names (for `pg_stat_statements`, both
+`pg_stat_statements` and `pg_stat_statements_info`). Moving the extension to
+another schema doesn't help: the guard counts any SELECT grant, whether or not
+the login can reach the schema. Never widen the allowlist to make the error go
+away.
 
 **Check before moving on:** connect with that string and run:
 - `SELECT * FROM users;` → `permission denied for table users`
