@@ -128,9 +128,12 @@ There is no signup page — accounts are created only via this CLI script:
 node db/createUser.js --email you@example.com --password "a real password" --name "Your Name" --role owner
 ```
 
-`--role` is `owner` or `analyst` (defaults to `analyst` if omitted). The rule
-approval step is owner-only. Run it again with a different `--email` for
-each additional teammate.
+Every account belongs to an organization. `--role` is the account's role in
+that organization: `owner` or `analyst` (defaults to `analyst` if omitted).
+The rule approval step is owner-only. Migrations create one organization,
+`demo`, which is used automatically while it's the only active organization.
+Otherwise, name the organization with `--org <slug>`. Run it again with a different `--email`
+for each additional teammate.
 
 ### 5. Start Ollama (for report generation)
 

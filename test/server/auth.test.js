@@ -19,7 +19,13 @@ describe('POST /api/auth/login', () => {
     const res = await request(app).post('/api/auth/login').set(CSRF_HEADERS).send({ email: user.email, password: user.password });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ id: user.id, email: user.email, full_name: user.full_name, role: 'owner' });
+    expect(res.body).toEqual({
+      id: user.id,
+      email: user.email,
+      full_name: user.full_name,
+      role: 'owner',
+      organization: { id: user.organization.id, name: user.organization.name, slug: user.organization.slug },
+    });
     expect(res.body).not.toHaveProperty('password_hash');
     expect(res.headers['set-cookie'].join(';')).toMatch(/arrear\.sid=.*HttpOnly/);
   });

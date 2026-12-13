@@ -55,7 +55,8 @@ Revenue Intelligence, AI Analyst.
 - `npm run migrate:up` / `migrate:down` / `migrate:create -- name`: schema changes are always new
   migration files with a working Down section. Never edit an applied migration.
 - `npm run seed`: runs migrations, then reseeds synthetic data. This TRUNCATEs app tables, so run it against local DBs only.
-- `node db/createUser.js --email ... --password ... --name ... --role owner`: create an account
+- `node db/createUser.js --email ... --password ... --name ... --role owner [--org slug]`: create an account
+  and its membership (roles are per organization, D8; `--org` defaults to the only active organization)
 - `npm run sandbox:login`: create/reset the local read-only login for rule preview and print the
   `.env` lines (local only; refuses when `DATABASE_URL` is set). Neon's is made by hand (DEPLOY.md).
 - `cd client && npm install && npm run dev`: UI on :5173, proxies `/api` to :3000

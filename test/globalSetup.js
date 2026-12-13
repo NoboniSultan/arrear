@@ -27,6 +27,15 @@ export default async function setup() {
     const { rows } = await client.query('SELECT current_database() AS name');
     assertTestDatabaseName(rows[0].name);
 
+    // Every non-system schema, not just public: a run killed mid-test can
+    // leave behind a schema a test created (sandbox.test.js makes some), and
+    // grants on it would make the sandbox guard refuse every later run.
+    const { rows: schemas } = await client.query(
+      "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public')"
+    );
+    for (const { nspname } of schemas) {
+      await client.query(`DROP SCHEMA "${nspname.replaceAll('"', '""')}" CASCADE`);
+    }
     await client.query('DROP SCHEMA public CASCADE');
     await client.query('CREATE SCHEMA public');
   } finally {

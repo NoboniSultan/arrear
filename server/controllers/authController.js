@@ -1,4 +1,5 @@
 const User = require('../models/user');
+const Membership = require('../models/membership');
 const { verifyPassword } = require('../services/authService');
 const { COOKIE_NAME } = require('../config/session');
 const pool = require('../config/db');
@@ -12,6 +13,18 @@ async function logAttempt(email, success, ipAddress) {
     'INSERT INTO login_attempts (email, success, ip_address) VALUES ($1, $2, $3)',
     [email, success, ipAddress]
   );
+}
+
+// The shape login and /me both return. `role` is the user's role in the
+// session's organization (D8), so the client reads it exactly as before.
+function currentUserBody({ user, membership, organization }) {
+  return {
+    id: user.id,
+    email: user.email,
+    full_name: user.full_name,
+    role: membership.role,
+    organization: { id: organization.id, name: organization.name, slug: organization.slug },
+  };
 }
 
 // express-session's regenerate() is callback-style; wrapped here so login()
@@ -45,6 +58,15 @@ async function login(req, res) {
       return res.status(401).json({ error: GENERIC_LOGIN_ERROR });
     }
 
+    // A user who belongs to no active organization has nothing to log in to.
+    // Same generic error, so this reveals nothing beyond a wrong password.
+    const membership = await Membership.findLoginMembership(user.id);
+    const context = membership && (await Membership.findSessionContext(user.id, membership.organization_id));
+    if (!context) {
+      await logAttempt(normalizedEmail, false, req.ip);
+      return res.status(401).json({ error: GENERIC_LOGIN_ERROR });
+    }
+
     await logAttempt(normalizedEmail, true, req.ip);
 
     // Regenerate the session ID BEFORE establishing the authenticated
@@ -52,9 +74,10 @@ async function login(req, res) {
     // that existed pre-login (e.g. one an attacker planted) is discarded.
     await regenerateSession(req);
     req.session.userId = user.id;
+    req.session.organizationId = context.organization.id;
     await User.updateLastLogin(user.id);
 
-    res.json({ id: user.id, email: user.email, full_name: user.full_name, role: user.role });
+    res.json(currentUserBody(context));
   } catch (err) {
     console.error('Login error:', err.message);
     res.status(500).json({ error: 'Login failed' });
@@ -75,21 +98,10 @@ function logout(req, res) {
   });
 }
 
-async function getCurrentUser(req, res) {
-  if (!req.session || !req.session.userId) {
-    return res.status(401).json({ error: 'Not logged in' });
-  }
-
-  try {
-    const user = await User.findById(req.session.userId);
-    if (!user || !user.is_active) {
-      return res.status(401).json({ error: 'Not logged in' });
-    }
-    res.json({ id: user.id, email: user.email, full_name: user.full_name, role: user.role });
-  } catch (err) {
-    console.error('getCurrentUser error:', err.message);
-    res.status(500).json({ error: 'Failed to load current user' });
-  }
+// Runs behind requireAuth (routes/auth.js), so /me applies exactly the same
+// user, membership and organization checks as every protected route.
+function getCurrentUser(req, res) {
+  res.json(currentUserBody({ user: req.user, membership: req.membership, organization: req.organization }));
 }
 
 module.exports = { login, logout, getCurrentUser };

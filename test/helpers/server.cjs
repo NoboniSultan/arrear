@@ -38,19 +38,69 @@ async function resetDb() {
   await pool.query(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
 }
 
+// The organization test users join unless a test says otherwise. resetDb
+// empties organizations too, so it is (re)created on demand.
+const DEFAULT_ORG_SLUG = 'test-org';
+
+let orgCounter = 0;
+
+async function createOrganization({ slug, name, isActive = true } = {}) {
+  orgCounter += 1;
+  const orgSlug = slug || `org-${orgCounter}`;
+  const { rows } = await pool.query(
+    `INSERT INTO organizations (name, slug, is_active) VALUES ($1, $2, $3)
+     RETURNING id, name, slug, is_active`,
+    [name || `Test organization ${orgSlug}`, orgSlug, isActive]
+  );
+  return rows[0];
+}
+
+async function defaultOrganization() {
+  const { rows } = await pool.query(
+    `INSERT INTO organizations (name, slug) VALUES ('Test organization', $1)
+     ON CONFLICT (slug) DO UPDATE SET slug = EXCLUDED.slug
+     RETURNING id, name, slug, is_active`,
+    [DEFAULT_ORG_SLUG]
+  );
+  return rows[0];
+}
+
+async function addMembership(user, organization, { role = 'analyst', isActive = true } = {}) {
+  const { rows } = await pool.query(
+    `INSERT INTO organization_memberships (organization_id, user_id, role, is_active)
+     VALUES ($1, $2, $3, $4) RETURNING id, organization_id, user_id, role, is_active`,
+    [organization.id, user.id, role, isActive]
+  );
+  return rows[0];
+}
+
 // Every user gets a unique email, which also keeps the login rate limiter
-// (keyed by IP + email) from leaking between tests.
-async function createUser({ role = 'analyst', isActive = true, password = DEFAULT_PASSWORD, fullName } = {}) {
+// (keyed by IP + email) from leaking between tests. `role` is the user's role
+// in `organization` (the shared test organization by default); pass
+// organization: null for a user with no membership at all.
+async function createUser({
+  role = 'analyst',
+  isActive = true,
+  password = DEFAULT_PASSWORD,
+  fullName,
+  organization,
+  membershipActive = true,
+} = {}) {
   userCounter += 1;
   const email = `user${userCounter}.${role}@example.test`;
   const passwordHash = await hashPassword(password);
+  // users.role is deprecated (migration 003) and never set here.
   const { rows } = await pool.query(
-    `INSERT INTO users (email, password_hash, full_name, role, is_active)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, email, full_name, role, is_active`,
-    [email, passwordHash, fullName || `Test ${role} ${userCounter}`, role, isActive]
+    `INSERT INTO users (email, password_hash, full_name, is_active)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, email, full_name, is_active`,
+    [email, passwordHash, fullName || `Test ${role} ${userCounter}`, isActive]
   );
-  return { ...rows[0], password };
+  const user = { ...rows[0], password };
+  if (organization === null) return user;
+  const org = organization || (await defaultOrganization());
+  await addMembership(user, org, { role, isActive: membershipActive });
+  return { ...user, role, organization: org };
 }
 
 // Returns a Supertest agent that keeps the session cookie between requests
@@ -72,4 +122,17 @@ async function createProgram({ name = 'MIPS', fullName = 'Merit-based Incentive 
   return rows[0];
 }
 
-module.exports = { app, pool, request, resetDb, createUser, loginAs, createProgram, DEFAULT_PASSWORD, CSRF_HEADERS };
+module.exports = {
+  app,
+  pool,
+  request,
+  resetDb,
+  createUser,
+  createOrganization,
+  defaultOrganization,
+  addMembership,
+  loginAs,
+  createProgram,
+  DEFAULT_PASSWORD,
+  CSRF_HEADERS,
+};
