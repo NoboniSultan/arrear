@@ -210,8 +210,10 @@ describe('every request re-checks the membership', () => {
 });
 
 describe('roles come from the membership in the session organization', () => {
+  // The program is in the organization the session opened.
   async function ruleInReview(agent) {
-    const program = await createProgram();
+    const me = await agent.get('/api/auth/me');
+    const program = await createProgram({ organization: me.body.organization });
     const created = await agent.post('/api/rules').send({ programId: program.id, name: 'Rule', sqlQuery: 'SELECT 1' });
     expect(created.status).toBe(201);
     const submitted = await agent.post(`/api/rules/${created.body.id}/submit-for-review`);

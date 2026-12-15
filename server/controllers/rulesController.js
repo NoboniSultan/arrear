@@ -4,9 +4,16 @@ const RuleReview = require('../models/ruleReview');
 const { previewRule: runPreview } = require('../services/rulePreviewService');
 const { isReadOnlyQuery } = require('../services/sqlValidationService');
 const { SandboxError } = require('../services/sqlSandbox');
+const { MAX_INT4 } = require('../models/organizationId');
 
 const EDITABLE_STATUSES = ['draft', 'in_review'];
 const REVIEW_ACTIONS = ['approved', 'requested_changes', 'rejected'];
+
+// programId arrives as a number or, from the rules page URL, a digit string.
+function parseId(value) {
+  const n = typeof value === 'string' && /^[1-9][0-9]{0,9}$/.test(value) ? Number(value) : value;
+  return Number.isInteger(n) && n >= 1 && n <= MAX_INT4 ? n : null;
+}
 
 async function listRules(req, res) {
   try {
@@ -42,8 +49,19 @@ async function createRule(req, res) {
     if (!programId || !name || !sqlQuery) {
       return res.status(400).json({ error: 'programId, name, and sqlQuery are required' });
     }
-    // Attributed to the authenticated session, not a client-supplied name.
-    const rule = await Rule.create({ programId, name, description, sqlQuery, createdBy: req.user.full_name });
+    const id = parseId(programId);
+    if (!id) return res.status(400).json({ error: 'programId must be a positive integer' });
+    // Organization and author come from the session, never the request body.
+    // A program in another organization looks exactly like a missing one.
+    const rule = await Rule.create({
+      organizationId: req.membership.organizationId,
+      programId: id,
+      name,
+      description,
+      sqlQuery,
+      createdBy: req.user.full_name,
+    });
+    if (!rule) return res.status(400).json({ error: 'Program not found' });
     res.status(201).json(rule);
   } catch (err) {
     console.error(err);
@@ -96,7 +114,7 @@ async function previewRule(req, res) {
   slot.workStarted = true;
   try {
     const sqlQuery = req.body.sqlQuery || rule.sql_query;
-    const result = await runPreview(sqlQuery);
+    const result = await runPreview(sqlQuery, { organizationId: req.membership.organizationId });
     res.json(result);
   } catch (err) {
     // SandboxError carries the right status: 400 when the query itself was
@@ -157,7 +175,14 @@ async function reviewRule(req, res) {
     }
 
     const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    // Reads are not scoped by organization yet (next PR), but a review is
+    // several writes without a transaction: the composite foreign key on
+    // rule_versions would refuse another organization's rule only after the
+    // review row was written. So check before writing anything, and answer like
+    // a missing rule.
+    if (!rule || rule.organization_id !== req.membership.organizationId) {
+      return res.status(404).json({ error: 'Rule not found' });
+    }
     if (rule.status !== 'in_review') {
       return res.status(409).json({ error: `Only rules that are in_review can be reviewed (current status: ${rule.status}).` });
     }
@@ -175,6 +200,7 @@ async function reviewRule(req, res) {
     if (action === 'approved') {
       const nextVersion = rule.version + 1;
       await RuleVersion.create({
+        organizationId: req.membership.organizationId,
         ruleId: rule.id,
         version: nextVersion,
         sqlQuery: rule.sql_query,

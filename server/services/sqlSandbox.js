@@ -13,8 +13,16 @@
 // 2. A guard query refuses to run if that login turns out to be over-privileged
 //    (superuser, a member of any other role, or able to read any table outside
 //    the allowlist).
-// 3. BEGIN READ ONLY. Load-bearing, not a nicety: without it even the sandbox
-//    role can write large objects and change its own settings.
+// 3. BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY. READ ONLY is
+//    load-bearing, not a nicety: without it even the sandbox role can write
+//    large objects and change its own settings. REPEATABLE READ fixes one
+//    snapshot at the first query (the guard), so the tenancy check (3a) and
+//    the analyst's query see exactly the same rows.
+// 3a. Tenancy check (D13). Sandboxed SQL is not scoped by organization yet, so
+//    run() refuses unless every row in every allowlisted table belongs to the
+//    caller's organization (or the table is empty). Under READ COMMITTED a row
+//    committed between the check and the query would slip through; under
+//    REPEATABLE READ the query can only see what the check saw.
 // 4. SET LOCAL statement_timeout. The analyst can't turn it off for the
 //    statement that is already running.
 // 5. DECLARE ... CURSOR FOR <sql>, sent with the extended protocol. The server
@@ -44,6 +52,7 @@ const READONLY_GROUP = 'arrear_readonly';
 // arrear_readonly. The guard below and test/server/migrations.test.js both use
 // this list, so widening it is one visible change (and a security change).
 const READONLY_TABLES = Object.freeze(['flagged_items', 'programs']);
+const MAX_INT4 = 2147483647;
 const UNAVAILABLE = 'The query sandbox is unavailable right now. Try again later.';
 
 const DEFAULT_LIMITS = Object.freeze({ rowLimit: 50, timeoutMs: 5000, maxBytes: 1024 * 1024 });
@@ -92,6 +101,28 @@ SELECT (session_user <> current_user
 const UNEXPECTED_RELATIONS_SQL = `
 SELECT format('%I.%I', n.nspname, c.relname) AS name ${readableOutsideAllowlist('$1')}
  ORDER BY 1 LIMIT 20`;
+
+// Per allowlisted table: the lowest and highest organization_id, and whether
+// any row lacks one (impossible while the column is NOT NULL, but then this
+// check would silently pass those rows). Every table needs organization_id: a
+// test in sandbox.test.js fails if one is added to READONLY_TABLES without it.
+// min/max and IS NULL are answered from the organization_id indexes.
+// The names are interpolated, so they must stay plain identifiers.
+for (const table of READONLY_TABLES) {
+  if (!/^[a-z_]+$/.test(table)) throw new Error(`sqlSandbox: unexpected table name ${table}`);
+}
+const TENANCY_SQL = READONLY_TABLES.map(
+  (table) =>
+    `SELECT '${table}' AS relation, min(organization_id) AS lo, max(organization_id) AS hi, ` +
+    `EXISTS (SELECT 1 FROM public.${table} WHERE organization_id IS NULL) AS has_null FROM public.${table}`
+).join('\nUNION ALL\n');
+
+// The allowlisted tables that hold a row the caller's organization doesn't own.
+function foreignTables(rows, organizationId) {
+  return rows
+    .filter((r) => r.has_null || (r.lo !== null && (r.lo !== organizationId || r.hi !== organizationId)))
+    .map((r) => r.relation);
+}
 
 class SandboxError extends Error {
   constructor(status, message, cause) {
@@ -183,14 +214,18 @@ function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_M
   /**
    * Runs one read-only query and returns its rows as plain objects.
    * @param {string} sql a single SELECT/VALUES statement (one trailing ; allowed)
-   * @param {{ rowLimit?: number, timeoutMs?: number, maxBytes?: number }} [limits]
+   * @param {{ organizationId: number, rowLimit?: number, timeoutMs?: number, maxBytes?: number }} options
+   *   organizationId is the caller's organization (req.membership.organizationId).
    * @returns {Promise<object[]>}
    */
-  async function run(sql, limits = {}) {
+  async function run(sql, { organizationId, ...limits } = {}) {
     const { rowLimit, timeoutMs, maxBytes } = { ...DEFAULT_LIMITS, ...limits };
     // These end up in SQL text, so they must be trusted integers, never user input.
     for (const [key, value] of Object.entries({ rowLimit, timeoutMs, maxBytes })) {
       if (!Number.isInteger(value) || value < 1) throw new Error(`sqlSandbox: ${key} must be a positive integer`);
+    }
+    if (!Number.isInteger(organizationId) || organizationId < 1 || organizationId > MAX_INT4) {
+      throw new Error('sqlSandbox: organizationId must be a positive integer');
     }
     if (maxBytes + MESSAGE_OVERHEAD_BYTES > maxMessageBytes) {
       throw new Error('sqlSandbox: maxBytes must leave 64 KB of headroom under maxMessageBytes');
@@ -212,7 +247,7 @@ function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_M
 
     try {
       await client.query(
-        `BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = ${timeoutMs}; ` +
+        `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = ${timeoutMs}; ` +
           `SET LOCAL lock_timeout = 2000; SET LOCAL idle_in_transaction_session_timeout = ${timeoutMs + 5000}`
       );
 
@@ -223,6 +258,26 @@ function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_M
             `(it must be a plain LOGIN role whose only membership is ${READONLY_GROUP}, ` +
             `able to read only ${READONLY_TABLES.join(', ')})` +
             (await describeUnexpectedRelations(client))
+        );
+        throw new SandboxError(503, UNAVAILABLE);
+      }
+
+      // The guard above was the transaction's first snapshot-taking statement
+      // (SET LOCAL takes none), so under REPEATABLE READ it fixed the snapshot
+      // that this check and the analyst's query both reuse. Keep the guard (or
+      // any other query) before this check and the DECLARE in the same transaction.
+      let tenancy;
+      try {
+        tenancy = await client.query(TENANCY_SQL);
+      } catch (err) {
+        // Not the analyst's fault (e.g. a table without organization_id): never a 400.
+        throw logged(new SandboxError(503, UNAVAILABLE, err));
+      }
+      const foreign = foreignTables(tenancy.rows, organizationId);
+      if (tenancy.rows.length !== READONLY_TABLES.length || foreign.length) {
+        console.error(
+          '[sql sandbox] refusing to run: sandboxed SQL is not scoped by organization yet, and ' +
+            `${foreign.join(', ') || 'the tenancy check'} holds rows that organization ${organizationId} does not own (D13)`
         );
         throw new SandboxError(503, UNAVAILABLE);
       }
@@ -266,7 +321,7 @@ function sandboxStatus(env = process.env) {
     : { configured: false, reason };
 }
 
-async function runReadOnlyQuery(sql, limits) {
+async function runReadOnlyQuery(sql, options) {
   if (!defaultSandbox) {
     const { config, reason } = getSandboxConnectionConfig();
     if (!config) {
@@ -278,7 +333,7 @@ async function runReadOnlyQuery(sql, limits) {
     }
     defaultSandbox = createSandbox(config);
   }
-  return defaultSandbox.run(sql, limits);
+  return defaultSandbox.run(sql, options);
 }
 
 async function endDefaultSandbox() {
@@ -298,4 +353,5 @@ module.exports = {
   DEFAULT_LIMITS,
   READONLY_GROUP,
   READONLY_TABLES,
+  TENANCY_SQL,
 };

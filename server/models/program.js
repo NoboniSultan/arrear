@@ -1,5 +1,6 @@
 const pool = require('../config/db');
 const FlaggedItem = require('./flaggedItem');
+const { assertOrganizationId } = require('./organizationId');
 
 function monthLabel(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
@@ -66,14 +67,15 @@ async function getById(id) {
   return rows[0];
 }
 
-async function create({ name, fullName, description, rulesVersion }) {
+async function create({ organizationId, name, fullName, description, rulesVersion }) {
+  assertOrganizationId(organizationId);
   const { rows } = await pool.query(
     `
-    INSERT INTO programs (name, full_name, description, rules_version, last_updated, status)
-    VALUES ($1, $2, $3, $4, now(), 'paused')
+    INSERT INTO programs (organization_id, name, full_name, description, rules_version, last_updated, status)
+    VALUES ($1, $2, $3, $4, $5, now(), 'paused')
     RETURNING *
     `,
-    [name, fullName, description, rulesVersion]
+    [organizationId, name, fullName, description, rulesVersion]
   );
   return rows[0];
 }

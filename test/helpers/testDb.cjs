@@ -84,6 +84,24 @@ async function dropDatabase(name) {
   await withMaintenanceClient((admin) => admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`));
 }
 
+// Empties every app table (including users and sessions) and restarts ids,
+// keeping the migrations table so the database still knows its migrations.
+// `db` is anything with .query (the app pool, or a pg Client). Checks the
+// connected database's name first, so this can never run outside a test DB.
+async function truncateAppTables(db) {
+  const { MIGRATIONS_TABLE } = require('../../db/migrate');
+  const { rows: dbRows } = await db.query('SELECT current_database() AS name');
+  assertTestDatabaseName(dbRows[0].name);
+
+  const { rows } = await db.query(
+    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> $1",
+    [MIGRATIONS_TABLE]
+  );
+  if (rows.length === 0) return;
+  const tables = rows.map((r) => `"${r.tablename}"`).join(', ');
+  await db.query(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
+}
+
 module.exports = {
   TEST_DB_NAME,
   SANDBOX_TEST_ROLE,
@@ -94,4 +112,5 @@ module.exports = {
   ensureDatabase,
   recreateDatabase,
   dropDatabase,
+  truncateAppTables,
 };

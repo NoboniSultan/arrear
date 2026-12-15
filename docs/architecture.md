@@ -143,6 +143,11 @@ from `db/schema.sql` (`CREATE TABLE IF NOT EXISTS`, no migrations).
 *(2026-12-13, migration 003: `organizations` and `organization_memberships` exist, and
 `users.role` is deprecated in favour of `organization_memberships.role`. See D8.)*
 
+*(2026-12-15, migration 004: `programs`, `rules`, `rule_versions`, `flagged_items`,
+`criteria_checklist`, `internal_notes`, `rule_set_changes` and `audit_events` carry
+`organization_id NOT NULL`, with composite foreign keys so a child can't belong to a different
+organization than its parent. See D13.)*
+
 **Missing compared with the spec (§8):** `data_sources`, `datasets`, `import_jobs`, `patients`, `encounters`, `conditions`,
 `observations`, `procedures`, `medications`, `claims`, and evidence links to source records.
 
@@ -243,7 +248,10 @@ preview should not wait for Week 9.
 >   the database work ends, so aborting and resending can't stack queries. The counts live in
 >   memory: they reset on restart and wouldn't be shared across several server instances.
 > - Catalog metadata (table and column names) is readable; values are not.
-> - No `organization_id` scoping.
+> - No `organization_id` scoping of the SQL itself. Since 2026-12-15 (D13) `run()` requires the
+>   caller's organization and refuses (503) unless every row of `flagged_items` and `programs`
+>   belongs to it, checked in the same REPEATABLE READ snapshot the query runs in. Statistics
+>   (`pg_stats`, `reltuples`) are not covered; see D13's runbook.
 > - The function allowlist, column allowlists and the SQLGlot parser are still Week 9 (D7). S4/S5
 >   are unchanged.
 
@@ -255,7 +263,7 @@ preview should not wait for Week 9.
 | A2 | **No self-approval check.** An owner can author and approve their own rule. The README promises "a second reviewer". | `rulesController.js:119` | Medium |
 | A3 | **Programs can be created, activated and reconfigured by any analyst.** No audit trail. | `routes/programs.js` | Medium |
 | A4 | **Item review accepts any `action` string and any status transition.** For example `submitted → new`, or `new → submitted` directly (the bulk approve does exactly this, `FlaggedItemsPage.jsx:144`). `requires_second_review` is stored but never enforced. | `flaggedItemsController.js:34` | Medium |
-| A5 | No org scoping anywhere. This is expected for 1.0, but every query must change when `organization_id` lands. | all models | n/a (2.0 work) |
+| A5 | No org scoping anywhere. This is expected for 1.0, but every query must change when `organization_id` lands. *(Part 1 done 2026-12-15, migration 004 / D13: `organization_id` on the data tables, composite foreign keys, every insert stamped from the session, and a rule may only be created in the caller's program. Reads are still unscoped; next PR.)* | all models | n/a (2.0 work) |
 
 ### 6.3 Session / CSRF
 

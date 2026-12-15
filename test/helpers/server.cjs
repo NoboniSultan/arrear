@@ -10,8 +10,7 @@ const request = require('supertest');
 const app = require('../../server/app');
 const pool = require('../../server/config/db');
 const { hashPassword } = require('../../server/services/authService');
-const { assertTestDatabaseName } = require('./testDb.cjs');
-const { MIGRATIONS_TABLE } = require('../../db/migrate');
+const { truncateAppTables } = require('./testDb.cjs');
 const { CSRF_HEADER, CSRF_HEADER_VALUE } = require('../../server/middleware/requireCsrfHeader');
 
 // What the real frontend sends on every request (client/src/services/api.js).
@@ -21,21 +20,9 @@ const DEFAULT_PASSWORD = 'correct-horse-battery-staple';
 
 let userCounter = 0;
 
-// Empties every app table (including users and sessions) and restarts ids.
-// Keeps the migrations table, so the database still knows which migrations
-// it has. Checks the connected database name first, so this can never run
-// against a non-test database.
+// Empties every app table (see truncateAppTables in testDb.cjs).
 async function resetDb() {
-  const { rows: dbRows } = await pool.query('SELECT current_database() AS name');
-  assertTestDatabaseName(dbRows[0].name);
-
-  const { rows } = await pool.query(
-    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> $1",
-    [MIGRATIONS_TABLE]
-  );
-  if (rows.length === 0) return;
-  const tables = rows.map((r) => `"${r.tablename}"`).join(', ');
-  await pool.query(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
+  await truncateAppTables(pool);
 }
 
 // The organization test users join unless a test says otherwise. resetDb
@@ -114,10 +101,17 @@ async function loginAs(user) {
   return agent;
 }
 
-async function createProgram({ name = 'MIPS', fullName = 'Merit-based Incentive Payment System' } = {}) {
+// The program belongs to `organization` (the shared test organization by
+// default), like the users createUser makes.
+async function createProgram({
+  name = 'MIPS',
+  fullName = 'Merit-based Incentive Payment System',
+  organization,
+} = {}) {
+  const org = organization || (await defaultOrganization());
   const { rows } = await pool.query(
-    `INSERT INTO programs (name, full_name, status) VALUES ($1, $2, 'active') RETURNING *`,
-    [name, fullName]
+    `INSERT INTO programs (organization_id, name, full_name, status) VALUES ($1, $2, $3, 'active') RETURNING *`,
+    [org.id, name, fullName]
   );
   return rows[0];
 }

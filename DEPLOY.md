@@ -130,6 +130,54 @@ UPDATE users u SET is_active = false
 ```
 The second statement can't be undone automatically, so note who it changes.
 
+**Upgrading to migration 004 (organization data):** every existing program,
+rule, rule version, flagged item, checklist row, note, rule-set change and audit
+event is backfilled into the `demo` organization. Nothing changes for users.
+- **During the deploy.** Render runs the migration while the previous build is
+  still serving. That build inserts without `organization_id`, and a
+  transitional trigger fills in `demo` for it, as long as `demo` is the only
+  organization. Once a second organization exists, such an insert fails instead
+  of guessing.
+- **If the migration fails with "canceling statement due to lock timeout"**, a
+  long request was holding a table. The migration waits at most 5 seconds for
+  each table lock, so it can't queue indefinitely behind a long request (and
+  hold up everything queued behind it). Requests to these tables can still pause
+  for a few seconds while it runs. Nothing was changed: redeploy.
+- **Rule preview** now refuses (503, "unavailable") unless every row of
+  `programs` and `flagged_items` belongs to the caller's organization (or the
+  table is empty), because preview SQL isn't scoped by organization yet (D13).
+  With only `demo`, previews work as before. Members of any other organization
+  get 503 while `demo` has data there.
+- **After removing another organization's data** (only possible once there is
+  more than one), refresh the statistics, which any role can read, so they stop
+  describing the deleted rows (D13). In the Neon SQL Editor:
+  ```sql
+  ANALYZE programs, flagged_items;
+  ```
+  ANALYZE only replaces statistics when rows remain. For a table it left empty
+  (`SELECT count(*) FROM programs` returns 0), also clear them (Postgres 18+,
+  run as the owner role; repeat with `flagged_items`):
+  ```sql
+  SELECT pg_clear_relation_stats('public', 'programs');
+  SELECT pg_clear_attribute_stats('public', 'programs', a.attname, false)
+    FROM pg_attribute a
+   WHERE a.attrelid = 'public.programs'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
+  ```
+  Check: `SELECT count(*) FROM pg_stats WHERE tablename IN ('programs', 'flagged_items');`
+  returns 0 for the emptied tables.
+- **Rolling the code back** is safe only while `demo` is the only organization.
+  The previous build never sends `organization_id`; the trigger covers its
+  inserts only in that case. Once another organization exists, even an empty
+  one, the previous build's writes (programs, rules, approvals, notes) fail with
+  500s, and its rule preview has no tenancy check, so it would show every
+  organization's rows. Roll forward instead, or remove the other organizations
+  first.
+- **Rolling the migration back** (`npm run migrate:down`) is refused while any
+  organization other than `demo` exists, because `organization_id` is the only
+  record of whose data is whose. If you really need it, first delete those
+  organizations' data and memberships, then the organizations, by hand. Rolling
+  back 003 as well also requires `demo` to be the only organization.
+
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
 ### Rule preview's read-only login (do this once, after migrations have run)
@@ -192,7 +240,7 @@ repeat step 6. Don't drop `arrear_readonly`: it holds the migration's grants, an
 a redeploy will not re-run migration 002 (it's already recorded as applied).
 Don't try to rebuild it by rolling migrations back on production either:
 - `npm run migrate:down` undoes only the newest migration, which is no longer 002;
-- rolling back 003 is refused once organizations hold data that a rollback would lose.
+- rolling back 003 or 004 is refused once organizations hold data that a rollback would lose.
 
 If the role really has to be rebuilt, fix it forward with a new migration that
 re-creates the role and repeats 002's grants.

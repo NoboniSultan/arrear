@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { Client } = require('pg');
-const { createSandbox, SandboxError } = require('../../server/services/sqlSandbox.js');
+const { createSandbox, SandboxError, READONLY_TABLES } = require('../../server/services/sqlSandbox.js');
 const { createFrameGuard, parseJsonExact } = require('../../server/services/sqlSandboxGuards.js');
 const { getSandboxConnectionConfig, describeConnection } = require('../../server/config/dbConnection.js');
 const { ensureSandboxLogin } = require('../../db/sandboxLogin.js');
@@ -17,7 +17,13 @@ const {
   SANDBOX_TEST_PASSWORD,
   testDbConfig,
   sandboxTestDbConfig,
+  truncateAppTables,
 } = require('../helpers/testDb.cjs');
+
+// run() requires the caller's organization (D13). The tables start empty
+// (beforeAll), and an empty table belongs to nobody, so any id passes the
+// tenancy check outside the tenancy tests below.
+const ORG = Object.freeze({ organizationId: 1 });
 
 let sandbox;
 let admin; // the app role (a superuser locally and in CI), for checks and setup
@@ -26,6 +32,8 @@ beforeAll(async () => {
   sandbox = createSandbox(sandboxTestDbConfig());
   admin = new Client(testDbConfig());
   await admin.connect();
+  // Earlier test files leave rows behind; the tenancy check would refuse them.
+  await truncateAppTables(admin);
 });
 
 afterAll(async () => {
@@ -54,33 +62,48 @@ async function programCount() {
 
 describe('sqlSandbox.run: results', () => {
   it('returns rows as plain objects and honours rowLimit', async () => {
-    expect(await sandbox.run('SELECT g FROM generate_series(1, 10) g', { rowLimit: 3 })).toEqual([
+    expect(await sandbox.run('SELECT g FROM generate_series(1, 10) g', { ...ORG, rowLimit: 3 })).toEqual([
       { g: 1 }, { g: 2 }, { g: 3 },
     ]);
   });
 
   it('formats values as JSON: numerics become numbers, dates become YYYY-MM-DD', async () => {
-    const rows = await sandbox.run("SELECT 1.50::numeric(10,2) AS n, DATE '2026-01-15' AS d, 'x' AS t, NULL AS z");
+    const rows = await sandbox.run("SELECT 1.50::numeric(10,2) AS n, DATE '2026-01-15' AS d, 'x' AS t, NULL AS z", ORG);
     expect(rows).toEqual([{ n: 1.5, d: '2026-01-15', t: 'x', z: null }]);
   });
 
   it('keeps big integers and long decimals exact (as strings) instead of rounding them', async () => {
     const rows = await sandbox.run(
-      'SELECT 9007199254740993::bigint AS big, 12345678901234567.89::numeric AS amt, 42::bigint AS small, 123.45::numeric AS money'
+      'SELECT 9007199254740993::bigint AS big, 12345678901234567.89::numeric AS amt, 42::bigint AS small, 123.45::numeric AS money',
+      ORG
     );
     expect(rows).toEqual([{ big: '9007199254740993', amt: '12345678901234567.89', small: 42, money: 123.45 }]);
   });
 
   it('rejects an empty query with 400', async () => {
-    const err = await rejection(sandbox.run('   '));
+    const err = await rejection(sandbox.run('   ', ORG));
     expect(err).toBeInstanceOf(SandboxError);
     expect(err.status).toBe(400);
   });
 
   it('refuses limits that are not positive integers (they are put into SQL text)', async () => {
-    await expect(sandbox.run('SELECT 1', { timeoutMs: '1000; RESET ALL' })).rejects.toThrow(/positive integer/);
-    await expect(sandbox.run('SELECT 1', { rowLimit: 0 })).rejects.toThrow(/positive integer/);
-    await expect(sandbox.run('SELECT 1', { maxBytes: 4 * 1024 * 1024 })).rejects.toThrow(/headroom/);
+    await expect(sandbox.run('SELECT 1', { ...ORG, timeoutMs: '1000; RESET ALL' })).rejects.toThrow(/timeoutMs must be a positive integer/);
+    await expect(sandbox.run('SELECT 1', { ...ORG, rowLimit: 0 })).rejects.toThrow(/rowLimit must be a positive integer/);
+    await expect(sandbox.run('SELECT 1', { ...ORG, maxBytes: 4 * 1024 * 1024 })).rejects.toThrow(/headroom/);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['zero', 0],
+    ['negative', -1],
+    ['a string', '1'],
+    ['a fraction', 1.5],
+    ['beyond int4', 2 ** 31],
+  ])('refuses an organizationId that is %s, before connecting', async (_label, organizationId) => {
+    const connect = vi.spyOn(sandbox.pool, 'connect');
+    await expect(sandbox.run('SELECT 1', { organizationId })).rejects.toThrow(/organizationId must be a positive integer/);
+    await expect(sandbox.run('SELECT 1')).rejects.toThrow(/organizationId must be a positive integer/);
+    expect(connect).not.toHaveBeenCalled();
   });
 });
 
@@ -88,7 +111,7 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
   it('cannot turn off its own statement timeout', async () => {
     const started = Date.now();
     const err = await rejection(
-      sandbox.run("SELECT set_config('statement_timeout', '0', false), pg_sleep(2)", { timeoutMs: 500 })
+      sandbox.run("SELECT set_config('statement_timeout', '0', false), pg_sleep(2)", { ...ORG, timeoutMs: 500 })
     );
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/0.5-second time limit/);
@@ -96,39 +119,39 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
   });
 
   it('times out a slow query whose work happens while rows are fetched', async () => {
-    const err = await rejection(sandbox.run('SELECT pg_sleep(1) FROM generate_series(1, 5)', { timeoutMs: 500 }));
+    const err = await rejection(sandbox.run('SELECT pg_sleep(1) FROM generate_series(1, 5)', { ...ORG, timeoutMs: 500 }));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/time limit/);
   });
 
   it('rejects multiple statements at the server', async () => {
-    const err = await rejection(sandbox.run('SELECT 1; SELECT current_user'));
+    const err = await rejection(sandbox.run('SELECT 1; SELECT current_user', ORG));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/multiple commands/);
   });
 
   it('rejects a data-modifying CTE and changes nothing', async () => {
     const before = await programCount();
-    const err = await rejection(sandbox.run('WITH d AS (DELETE FROM programs RETURNING *) SELECT * FROM d'));
+    const err = await rejection(sandbox.run('WITH d AS (DELETE FROM programs RETURNING *) SELECT * FROM d', ORG));
     expect(err.status).toBe(400);
     expect(err.cause.code).toBe('0A000');
     expect(await programCount()).toBe(before);
   });
 
   it('rejects anything but SELECT/VALUES', async () => {
-    const err = await rejection(sandbox.run("INSERT INTO programs (name, full_name) VALUES ('X', 'X')"));
+    const err = await rejection(sandbox.run("INSERT INTO programs (name, full_name) VALUES ('X', 'X')", ORG));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/syntax error/);
   });
 
   it('cannot use sequences', async () => {
-    const err = await rejection(sandbox.run("SELECT nextval('rules_id_seq')"));
+    const err = await rejection(sandbox.run("SELECT nextval('rules_id_seq')", ORG));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/permission denied/);
   });
 
   it('cannot write large objects: READ ONLY is load-bearing', async () => {
-    const err = await rejection(sandbox.run("SELECT lo_from_bytea(0, 'x')"));
+    const err = await rejection(sandbox.run("SELECT lo_from_bytea(0, 'x')", ORG));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/read-only transaction/);
   });
@@ -138,7 +161,7 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
     // Turn that off to prove run() itself opens a READ ONLY transaction.
     await admin.query(`ALTER ROLE ${SANDBOX_TEST_ROLE} SET default_transaction_read_only = off`);
     try {
-      const err = await rejection(sandbox.run("SELECT lo_from_bytea(0, 'x')"));
+      const err = await rejection(sandbox.run("SELECT lo_from_bytea(0, 'x')", ORG));
       expect(err.message).toMatch(/read-only transaction/);
     } finally {
       await admin.query(`ALTER ROLE ${SANDBOX_TEST_ROLE} SET default_transaction_read_only = on`);
@@ -146,20 +169,20 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
   });
 
   it('cannot change settings for later queries (each run gets a fresh connection)', async () => {
-    expect(await sandbox.run("SELECT set_config('application_name', 'tampered', false) AS a")).toEqual([{ a: 'tampered' }]);
-    expect(await sandbox.run("SELECT current_setting('application_name') AS a")).toEqual([{ a: 'arrear-sandbox' }]);
+    expect(await sandbox.run("SELECT set_config('application_name', 'tampered', false) AS a", ORG)).toEqual([{ a: 'tampered' }]);
+    expect(await sandbox.run("SELECT current_setting('application_name') AS a", ORG)).toEqual([{ a: 'arrear-sandbox' }]);
   });
 
   it('runs the analyst query with a pinned search_path while rows are fetched', async () => {
     // sandbox_fetch_json pins search_path, so text resolved at run time (for
     // example inside query_to_xml) only sees pg_catalog. Table names in the
     // query itself are resolved earlier, when it is planned, so they still work.
-    expect(await sandbox.run("SELECT current_setting('search_path') AS sp")).toEqual([{ sp: 'pg_catalog, pg_temp' }]);
-    expect((await sandbox.run('SELECT count(*)::int AS n FROM programs')).length).toBe(1);
+    expect(await sandbox.run("SELECT current_setting('search_path') AS sp", ORG)).toEqual([{ sp: 'pg_catalog, pg_temp' }]);
+    expect((await sandbox.run('SELECT count(*)::int AS n FROM programs', ORG)).length).toBe(1);
   });
 
   it('caps the result size inside Postgres', async () => {
-    const err = await rejection(sandbox.run("SELECT repeat('x', 2000) AS a FROM generate_series(1, 10)", { maxBytes: 5000 }));
+    const err = await rejection(sandbox.run("SELECT repeat('x', 2000) AS a FROM generate_series(1, 10)", { ...ORG, maxBytes: 5000 }));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/larger than/);
   });
@@ -187,29 +210,29 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
       return client;
     });
 
-    await sandbox.run('SELECT 1').catch(() => {});
+    await sandbox.run('SELECT 1', ORG).catch(() => {});
 
     expect(errorLog.mock.calls.flat().join(' ')).toMatch(/simulated backend termination/);
   });
 
   it('rejects an oversized error message before Node buffers it (a 600 MB one used to crash the server)', async () => {
     // Postgres echoes the whole value in "invalid input syntax for type integer".
-    const err = await rejection(sandbox.run("SELECT repeat('x', 3000000)::int"));
+    const err = await rejection(sandbox.run("SELECT repeat('x', 3000000)::int", ORG));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/oversized message/);
-    expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+    expect(await sandbox.run('SELECT 1 AS ok', ORG)).toEqual([{ ok: 1 }]);
   });
 
   it('rejects other oversized server messages too (a huge setting report)', async () => {
     const err = await rejection(
-      sandbox.run("SELECT length(set_config('application_name', repeat('x', 3000000), false)) AS n")
+      sandbox.run("SELECT length(set_config('application_name', repeat('x', 3000000), false)) AS n", ORG)
     );
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/oversized message/);
   });
 
   it('cuts long Postgres error messages short', async () => {
-    const err = await rejection(sandbox.run("SELECT repeat('y', 5000)::int"));
+    const err = await rejection(sandbox.run("SELECT repeat('y', 5000)::int", ORG));
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/^invalid input syntax for type integer/);
     expect(err.message).toMatch(/\(truncated\)$/);
@@ -238,21 +261,21 @@ describe('sqlSandbox.run: guarantees enforced by Postgres', () => {
          AND pg_stat_clear_snapshot()::text = ''`;
     try {
       const deadline = Date.now() + 2500;
-      const kill = racer.run(killer, { timeoutMs: 3000 }).catch(() => {});
+      const kill = racer.run(killer, { ...ORG, timeoutMs: 3000 }).catch(() => {});
       const loop = async () => {
-        while (Date.now() < deadline) await racer.run('SELECT 1 AS ok').catch(() => {});
+        while (Date.now() < deadline) await racer.run('SELECT 1 AS ok', ORG).catch(() => {});
       };
       await Promise.all([kill, loop(), loop()]);
       // Still alive, and a fresh query works.
-      expect(await racer.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+      expect(await racer.run('SELECT 1 AS ok', ORG)).toEqual([{ ok: 1 }]);
     } finally {
       await racer.end();
     }
   }, 15000);
 
   it('closes every connection it opened', async () => {
-    await sandbox.run('SELECT 1');
-    await sandbox.run('SELECT 2');
+    await sandbox.run('SELECT 1', ORG);
+    await sandbox.run('SELECT 2', ORG);
     let open = -1;
     for (let i = 0; i < 20 && open !== 0; i += 1) {
       const { rows } = await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE usename = $1', [
@@ -270,7 +293,7 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     const appSandbox = createSandbox(testDbConfig());
     try {
-      const err = await rejection(appSandbox.run('SELECT 1'));
+      const err = await rejection(appSandbox.run('SELECT 1', ORG));
       expect(err.status).toBe(503);
       expect(errorLog.mock.calls.flat().join(' ')).toMatch(/over-privileged/);
     } finally {
@@ -282,20 +305,20 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     await admin.query(`GRANT pg_read_all_data TO ${SANDBOX_TEST_ROLE} WITH INHERIT FALSE, SET TRUE`);
     try {
-      const err = await rejection(sandbox.run('SELECT 1'));
+      const err = await rejection(sandbox.run('SELECT 1', ORG));
       expect(err.status).toBe(503);
       expect(errorLog.mock.calls.flat().join(' ')).toMatch(/over-privileged/);
     } finally {
       await admin.query(`REVOKE pg_read_all_data FROM ${SANDBOX_TEST_ROLE}`);
     }
-    expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+    expect(await sandbox.run('SELECT 1 AS ok', ORG)).toEqual([{ ok: 1 }]);
   });
 
   it('refuses to run when the login can read even one column of users', async () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     await admin.query(`GRANT SELECT (email) ON users TO ${SANDBOX_TEST_ROLE}`);
     try {
-      const err = await rejection(sandbox.run('SELECT 1'));
+      const err = await rejection(sandbox.run('SELECT 1', ORG));
       expect(err.status).toBe(503);
       expect(errorLog.mock.calls.flat().join(' ')).toMatch(/over-privileged/);
     } finally {
@@ -332,7 +355,7 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
       const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
       await admin.query(grant.replaceAll('{role}', SANDBOX_TEST_ROLE));
       try {
-        const err = await rejection(sandbox.run('SELECT 1'));
+        const err = await rejection(sandbox.run('SELECT 1', ORG));
         expect(err.status).toBe(503);
         expect(err.message).not.toContain(logged);
         const log = errorLog.mock.calls.flat().join(' ');
@@ -341,7 +364,7 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
       } finally {
         await admin.query(undo.replaceAll('{role}', SANDBOX_TEST_ROLE));
       }
-      expect(await sandbox.run('SELECT 1 AS ok')).toEqual([{ ok: 1 }]);
+      expect(await sandbox.run('SELECT 1 AS ok', ORG)).toEqual([{ ok: 1 }]);
     });
   }
 
@@ -349,7 +372,7 @@ describe('sqlSandbox.run: refuses unsafe or broken setups (503)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = createSandbox({ ...sandboxTestDbConfig(), host: '127.0.0.1', port: 9 });
     try {
-      const err = await rejection(broken.run('SELECT 1'));
+      const err = await rejection(broken.run('SELECT 1', ORG));
       expect(err.status).toBe(503);
       expect(err.message).toBe('The query sandbox is unavailable right now. Try again later.');
       expect(err.message).not.toMatch(/127\.0\.0\.1|ECONNREFUSED/);
@@ -531,5 +554,163 @@ describe('parseJsonExact', () => {
   it('leaves digits inside strings alone, including escaped quotes', () => {
     expect(parseJsonExact('{"s":"9007199254740993","t":"say \\"12345678901234567890\\" ok","n":null}'))
       .toEqual({ s: '9007199254740993', t: 'say "12345678901234567890" ok', n: null });
+  });
+});
+
+// D13: sandboxed SQL is not scoped by organization yet, so run() refuses
+// unless every row of every allowlisted table belongs to the caller.
+describe('sqlSandbox.run: tenancy check (D13)', () => {
+  let orgA;
+  let orgB;
+  const asA = () => ({ organizationId: orgA });
+  const asB = () => ({ organizationId: orgB });
+
+  async function insertOrg(slug) {
+    const { rows } = await admin.query('INSERT INTO organizations (name, slug) VALUES ($1, $1) RETURNING id', [slug]);
+    return rows[0].id;
+  }
+  async function insertProgram(orgId, name = 'P') {
+    const { rows } = await admin.query(
+      'INSERT INTO programs (organization_id, name, full_name) VALUES ($1, $2, $2) RETURNING id',
+      [orgId, name]
+    );
+    return rows[0].id;
+  }
+  async function insertItem(orgId, programId) {
+    await admin.query(
+      `INSERT INTO flagged_items (organization_id, program_id, patient_ref, title, criteria_matched, estimated_dollar_value)
+       VALUES ($1, $2, 'SYN-0001', 'T', 'c', 1)`,
+      [orgId, programId]
+    );
+  }
+  async function refusal(promise) {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const err = await rejection(promise);
+    expect(err).toBeInstanceOf(SandboxError);
+    expect(err.status).toBe(503);
+    expect(err.message).toBe('The query sandbox is unavailable right now. Try again later.');
+    const log = errorLog.mock.calls.flat().join(' ');
+    expect(log).toMatch(/not scoped by organization yet/);
+    return log;
+  }
+
+  beforeAll(async () => {
+    orgA = await insertOrg('tenancy-a');
+    orgB = await insertOrg('tenancy-b');
+  });
+
+  afterEach(async () => {
+    await admin.query('TRUNCATE programs, flagged_items RESTART IDENTITY CASCADE');
+  });
+
+  afterAll(async () => {
+    await admin.query('DELETE FROM organizations WHERE id = ANY($1)', [[orgA, orgB]]);
+  });
+
+  it('every allowlisted table has a NOT NULL organization_id (the check depends on it)', async () => {
+    const { rows } = await admin.query(
+      `SELECT table_name, is_nullable FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = 'organization_id' AND table_name = ANY($1)`,
+      [READONLY_TABLES]
+    );
+    expect(rows.map((r) => r.table_name).sort()).toEqual([...READONLY_TABLES].sort());
+    expect(rows.every((r) => r.is_nullable === 'NO')).toBe(true);
+  });
+
+  it('runs when the tables are empty', async () => {
+    expect(await sandbox.run('SELECT count(*)::int AS n FROM programs', asA())).toEqual([{ n: 0 }]);
+  });
+
+  it('runs when every row is the caller\'s', async () => {
+    const programId = await insertProgram(orgA);
+    await insertItem(orgA, programId);
+    expect(await sandbox.run('SELECT organization_id FROM flagged_items', asA())).toEqual([{ organization_id: orgA }]);
+  });
+
+  it('refuses when the only rows belong to another organization', async () => {
+    await insertProgram(orgB);
+    const log = await refusal(sandbox.run('SELECT 1', asA()));
+    expect(log).toContain('programs');
+    expect(log).not.toContain('flagged_items');
+  });
+
+  it('refuses both organizations when one table holds rows of each', async () => {
+    await insertProgram(orgA, 'PA');
+    await insertProgram(orgB, 'PB');
+    await refusal(sandbox.run('SELECT 1', asA()));
+    await refusal(sandbox.run('SELECT 1', asB()));
+  });
+
+  it('checks every table on its own (programs all A, flagged_items B)', async () => {
+    // The composite foreign keys make this impossible through normal inserts,
+    // so bypass them: the check must not rely on them.
+    const programId = await insertProgram(orgA);
+    await admin.query('SET session_replication_role = replica');
+    try {
+      await insertItem(orgB, programId);
+    } finally {
+      await admin.query('SET session_replication_role = DEFAULT');
+    }
+    const log = await refusal(sandbox.run('SELECT 1', asA()));
+    expect(log).toContain('flagged_items');
+    expect(log).not.toMatch(/programs/);
+  });
+
+  it('refuses a row without an organization_id (if NOT NULL were ever dropped)', async () => {
+    await insertProgram(orgA, 'PA');
+    await admin.query('ALTER TABLE programs ALTER COLUMN organization_id DROP NOT NULL');
+    try {
+      // replica mode skips the transitional trigger that would fill it in.
+      await admin.query('SET session_replication_role = replica');
+      await admin.query("INSERT INTO programs (organization_id, name, full_name) VALUES (NULL, 'PN', 'PN')");
+      await admin.query('SET session_replication_role = DEFAULT');
+      const log = await refusal(sandbox.run('SELECT 1', asA()));
+      expect(log).toContain('programs');
+    } finally {
+      await admin.query('SET session_replication_role = DEFAULT');
+      await admin.query('DELETE FROM programs WHERE organization_id IS NULL');
+      await admin.query('ALTER TABLE programs ALTER COLUMN organization_id SET NOT NULL');
+    }
+  });
+
+  it('answers 503, never 400, when the check itself fails', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await admin.query('ALTER TABLE programs RENAME COLUMN organization_id TO organization_id_renamed');
+    try {
+      const err = await rejection(sandbox.run('SELECT 1', asA()));
+      expect(err.status).toBe(503);
+      expect(err.message).not.toMatch(/organization_id/);
+      expect(errorLog.mock.calls.flat().join(' ')).toMatch(/organization_id/);
+    } finally {
+      await admin.query('ALTER TABLE programs RENAME COLUMN organization_id_renamed TO organization_id');
+    }
+  });
+
+  it('runs the query on the snapshot the check saw (a row committed in between is invisible)', async () => {
+    // Under READ COMMITTED, B's row, committed after the check but before the
+    // analyst's query starts, would be returned to A.
+    await insertProgram(orgA, 'PA');
+    const realConnect = sandbox.pool.connect.bind(sandbox.pool);
+    let injected = false;
+    vi.spyOn(sandbox.pool, 'connect').mockImplementation(async () => {
+      const client = await realConnect();
+      const realQuery = client.query.bind(client);
+      client.query = async (config, ...rest) => {
+        const text = typeof config === 'string' ? config : config.text;
+        if (text.startsWith('DECLARE')) {
+          await admin.query("INSERT INTO programs (organization_id, name, full_name) VALUES ($1, 'PB', 'PB')", [orgB]);
+          injected = true;
+        }
+        return realQuery(config, ...rest);
+      };
+      return client;
+    });
+
+    const rows = await sandbox.run('SELECT organization_id, name FROM programs ORDER BY id', asA());
+
+    expect(injected).toBe(true);
+    expect(rows).toEqual([{ organization_id: orgA, name: 'PA' }]);
+    const { rows: all } = await admin.query('SELECT count(*)::int AS n FROM programs');
+    expect(all[0].n).toBe(2);
   });
 });
