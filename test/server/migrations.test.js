@@ -65,6 +65,9 @@ async function appliedMigrations() {
 }
 
 const migrate = (options = {}) => runMigrations({ databaseUrl: scratchConfig, silent: true, ...options });
+// Up to and including the named migration (from an empty database).
+const migrateTo = (name) => migrate({ count: ALL_MIGRATIONS.indexOf(name) + 1 });
+const migrationsTo = (name) => ALL_MIGRATIONS.slice(0, ALL_MIGRATIONS.indexOf(name) + 1);
 
 beforeEach(async () => {
   await recreateDatabase(SCRATCH_DB);
@@ -112,8 +115,10 @@ describe('migrate up', () => {
 
     expect(ran).toEqual(ALL_MIGRATIONS);
     expect(await appliedMigrations()).toEqual(ALL_MIGRATIONS);
-    const { rows } = await client.query('SELECT name, full_name FROM programs');
-    expect(rows).toEqual([{ name: 'MIPS', full_name: 'Existing program' }]);
+    const { rows } = await client.query(
+      'SELECT p.name, p.full_name, o.slug FROM programs p JOIN organizations o ON o.id = p.organization_id'
+    );
+    expect(rows).toEqual([{ name: 'MIPS', full_name: 'Existing program', slug: 'demo' }]);
     const { rows: members } = await client.query(
       `SELECT u.email, m.role, o.slug FROM organization_memberships m
          JOIN users u ON u.id = m.user_id JOIN organizations o ON o.id = m.organization_id`
@@ -242,8 +247,11 @@ describe('002_readonly_role', () => {
   });
 });
 
+// Pinned to 003: a plain migrate() would also apply 004, and a rollback would
+// then undo 004 instead of 003.
 describe('003_organizations', () => {
-  const upTo002 = () => migrate({ count: ALL_MIGRATIONS.indexOf('002_readonly_role') + 1 });
+  const upTo002 = () => migrateTo('002_readonly_role');
+  const upTo003 = () => migrate({ count: 1 }); // after upTo002
 
   async function insertUser(email, role, isActive = true) {
     const { rows } = await client.query(
@@ -339,7 +347,7 @@ describe('003_organizations', () => {
     await insertUser('a-owner@example.test', 'owner');
     await insertUser('b-demoted@example.test', 'owner');
     await insertUser('c-inactive@example.test', 'owner', false);
-    await migrate();
+    await upTo003();
     // A demotion made after 003 must survive the rollback, not be undone by it.
     await client.query(
       `UPDATE organization_memberships SET role = 'analyst'
@@ -355,7 +363,7 @@ describe('003_organizations', () => {
     ]);
     expect(await roleColumnComment()).toBeNull();
 
-    expect(await migrate()).toEqual(['003_organizations']);
+    expect(await upTo003()).toEqual(['003_organizations']);
     expect((await memberships()).map((m) => [m.email, m.role])).toEqual([
       ['a-owner@example.test', 'owner'],
       ['b-demoted@example.test', 'analyst'],
@@ -384,21 +392,238 @@ describe('003_organizations', () => {
     it(`refuses to roll back when ${name}, and changes nothing`, async () => {
       await upTo002();
       await insertUser('a-owner@example.test', 'owner');
-      await migrate();
+      await upTo003();
       await setup();
       const before = { tables: await tableNames(), memberships: await memberships(), roles: await usersRoles() };
 
       await expect(migrate({ direction: 'down' })).rejects.toThrow(/Refusing to roll back 003_organizations/);
       await expect(migrate({ direction: 'down' })).rejects.toThrow(message);
 
-      expect(await appliedMigrations()).toEqual(ALL_MIGRATIONS);
+      expect(await appliedMigrations()).toEqual(migrationsTo('003_organizations'));
       expect({ tables: await tableNames(), memberships: await memberships(), roles: await usersRoles() }).toEqual(before);
     });
   }
 
   it('allows the rollback when the only user without a membership is deactivated', async () => {
-    await migrate();
+    await migrateTo('003_organizations');
     await insertUser('gone@example.test', 'owner', false);
     expect(await migrate({ direction: 'down' })).toEqual(['003_organizations']);
   });
+});
+
+describe('004_org_scoped_data', () => {
+  const upTo003 = () => migrateTo('003_organizations');
+
+  // The tables that get organization_id, and the ones that deliberately don't.
+  const ORG_DATA_TABLES = [
+    'audit_events', 'criteria_checklist', 'flagged_items', 'internal_notes',
+    'programs', 'rule_set_changes', 'rule_versions', 'rules',
+  ];
+  const PARENT_SCOPED_TABLES = ['recovery_summary', 'review_log', 'rule_reviews'];
+
+  // One row in every data table, inserted the way pre-004 code does: without
+  // organization_id. Returns the ids.
+  async function insertLegacyRows() {
+    const q = async (sql, params) => (await client.query(sql, params)).rows[0]?.id;
+    const programId = await q("INSERT INTO programs (name, full_name) VALUES ('MIPS', 'MIPS') RETURNING id");
+    await client.query(
+      "INSERT INTO rule_set_changes (program_id, version, change_date, description) VALUES ($1, '1', '2026-01-01', 'd')",
+      [programId]
+    );
+    const ruleId = await q("INSERT INTO rules (program_id, name, sql_query) VALUES ($1, 'R', 'SELECT 1') RETURNING id", [programId]);
+    await client.query("INSERT INTO rule_versions (rule_id, version, sql_query) VALUES ($1, 1, 'SELECT 1')", [ruleId]);
+    await client.query("INSERT INTO rule_reviews (rule_id, reviewer, action) VALUES ($1, 'x', 'approved')", [ruleId]);
+    const itemId = await q(
+      "INSERT INTO flagged_items (patient_ref, program_id, rule_id) VALUES ('SYN-0001', $1, $2) RETURNING id",
+      [programId, ruleId]
+    );
+    await client.query("INSERT INTO criteria_checklist (flagged_item_id, criterion) VALUES ($1, 'c')", [itemId]);
+    await client.query("INSERT INTO audit_events (flagged_item_id, event_type, description) VALUES ($1, 'detected', 'd')", [itemId]);
+    await client.query("INSERT INTO internal_notes (flagged_item_id, author, note) VALUES ($1, 'x', 'n')", [itemId]);
+    await client.query("INSERT INTO review_log (flagged_item_id, reviewer, action) VALUES ($1, 'x', 'reviewed')", [itemId]);
+    await client.query("INSERT INTO recovery_summary (program_id, period) VALUES ($1, '2026-01')", [programId]);
+    return { programId, ruleId, itemId };
+  }
+
+  async function orgColumns() {
+    const { rows } = await client.query(
+      `SELECT table_name, is_nullable, column_default FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = 'organization_id' AND table_name <> 'organization_memberships'
+        ORDER BY table_name`
+    );
+    return rows;
+  }
+
+  async function orgSlugsByTable() {
+    const result = {};
+    for (const table of ORG_DATA_TABLES) {
+      const { rows } = await client.query(
+        `SELECT DISTINCT o.slug FROM ${table} t JOIN organizations o ON o.id = t.organization_id ORDER BY 1`
+      );
+      result[table] = rows.map((r) => r.slug);
+    }
+    return result;
+  }
+
+  async function rowCounts() {
+    const result = {};
+    for (const table of [...ORG_DATA_TABLES, ...PARENT_SCOPED_TABLES]) {
+      const { rows } = await client.query(`SELECT count(*)::int AS n FROM ${table}`);
+      result[table] = rows[0].n;
+    }
+    return result;
+  }
+
+  async function schemaObjects() {
+    const { rows: constraints } = await client.query(
+      `SELECT conname FROM pg_constraint
+        WHERE conname LIKE '%same_org_fkey' OR conname LIKE '%_id_organization_id_key' ORDER BY 1`
+    );
+    const { rows: triggers } = await client.query(
+      "SELECT tgname FROM pg_trigger WHERE tgname LIKE '%fill_legacy_organization_id' ORDER BY 1"
+    );
+    return { columns: await orgColumns(), constraints: constraints.map((r) => r.conname), triggers: triggers.map((r) => r.tgname) };
+  }
+
+  const everyTableIs = (slugs) => Object.fromEntries(ORG_DATA_TABLES.map((t) => [t, slugs]));
+
+  // The path Neon takes: data already exists when 004 runs.
+  it('backfills every existing row into "demo" and makes organization_id required, with no default', async () => {
+    await upTo003();
+    await insertLegacyRows();
+
+    expect(await migrate()).toEqual(ALL_MIGRATIONS.slice(ALL_MIGRATIONS.indexOf('004_org_scoped_data')));
+
+    expect(await orgSlugsByTable()).toEqual(everyTableIs(['demo']));
+    expect(await orgColumns()).toEqual(
+      ORG_DATA_TABLES.map((t) => ({ table_name: t, is_nullable: 'NO', column_default: null }))
+    );
+    // Read only through their parent (D13): no column of their own.
+    expect((await orgColumns()).map((c) => c.table_name)).not.toEqual(expect.arrayContaining(PARENT_SCOPED_TABLES));
+  });
+
+  it('refuses to run when data exists but "demo" does not, and changes nothing', async () => {
+    await upTo003();
+    await insertLegacyRows();
+    await client.query("DELETE FROM organizations WHERE slug = 'demo'");
+
+    await expect(migrate()).rejects.toThrow(/backfills existing data into the "demo" organization/);
+
+    expect(await appliedMigrations()).toEqual(migrationsTo('003_organizations'));
+    expect(await orgColumns()).toEqual([]);
+  });
+
+  it('runs on an empty database even without "demo"', async () => {
+    await upTo003();
+    await client.query("DELETE FROM organizations WHERE slug = 'demo'");
+    expect(await migrate()).toEqual(['004_org_scoped_data']);
+  });
+
+  it('keeps inserts from the previous build working while "demo" is the only organization', async () => {
+    await migrate();
+    // Old code never names an organization: the transitional trigger fills in demo.
+    await insertLegacyRows();
+    expect(await orgSlugsByTable()).toEqual(everyTableIs(['demo']));
+  });
+
+  it('refuses an insert without organization_id once another organization exists, and never overwrites one', async () => {
+    await migrate();
+    const { rows: [other] } = await client.query("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id");
+
+    const err = await client.query("INSERT INTO programs (name, full_name) VALUES ('P', 'P')").catch((e) => e);
+    expect(err.message).toMatch(/organization_id is required \(table programs\)/);
+    expect(err.code).toBe('23502');
+
+    await client.query("INSERT INTO programs (organization_id, name, full_name) VALUES ($1, 'P', 'P')", [other.id]);
+    expect(await orgSlugsByTable()).toMatchObject({ programs: ['other'] });
+  });
+
+  it('rejects every child row whose parent belongs to another organization', async () => {
+    await migrate();
+    const { rows: [demo] } = await client.query("SELECT id FROM organizations WHERE slug = 'demo'");
+    const { rows: [other] } = await client.query("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id");
+    const id = async (sql, params) => (await client.query(sql, params)).rows[0].id;
+    const demoProgram = await id("INSERT INTO programs (organization_id, name, full_name) VALUES ($1, 'D', 'D') RETURNING id", [demo.id]);
+    const otherProgram = await id("INSERT INTO programs (organization_id, name, full_name) VALUES ($1, 'O', 'O') RETURNING id", [other.id]);
+    const demoRule = await id(
+      "INSERT INTO rules (organization_id, program_id, name, sql_query) VALUES ($1, $2, 'R', 'SELECT 1') RETURNING id",
+      [demo.id, demoProgram]
+    );
+    const demoItem = await id(
+      "INSERT INTO flagged_items (organization_id, program_id, rule_id, patient_ref) VALUES ($1, $2, $3, 'SYN-0001') RETURNING id",
+      [demo.id, demoProgram, demoRule]
+    );
+
+    const crossOrg = [
+      ['rules_program_same_org_fkey', 'INSERT INTO rules (organization_id, program_id, name, sql_query) VALUES ($1, $2, \'R\', \'SELECT 1\')', [other.id, demoProgram]],
+      ['rule_versions_rule_same_org_fkey', 'INSERT INTO rule_versions (organization_id, rule_id, version, sql_query) VALUES ($1, $2, 2, \'SELECT 1\')', [other.id, demoRule]],
+      ['flagged_items_program_same_org_fkey', 'INSERT INTO flagged_items (organization_id, program_id, patient_ref) VALUES ($1, $2, \'SYN-0002\')', [other.id, demoProgram]],
+      ['flagged_items_rule_same_org_fkey', 'INSERT INTO flagged_items (organization_id, program_id, rule_id, patient_ref) VALUES ($1, $2, $3, \'SYN-0003\')', [other.id, otherProgram, demoRule]],
+      ['criteria_checklist_flagged_item_same_org_fkey', 'INSERT INTO criteria_checklist (organization_id, flagged_item_id, criterion) VALUES ($1, $2, \'c\')', [other.id, demoItem]],
+      ['internal_notes_flagged_item_same_org_fkey', 'INSERT INTO internal_notes (organization_id, flagged_item_id, author, note) VALUES ($1, $2, \'x\', \'n\')', [other.id, demoItem]],
+      ['audit_events_flagged_item_same_org_fkey', 'INSERT INTO audit_events (organization_id, flagged_item_id, event_type, description) VALUES ($1, $2, \'e\', \'d\')', [other.id, demoItem]],
+      ['rule_set_changes_program_same_org_fkey', 'INSERT INTO rule_set_changes (organization_id, program_id, version, change_date, description) VALUES ($1, $2, \'1\', \'2026-01-01\', \'d\')', [other.id, demoProgram]],
+    ];
+    for (const [constraint, sql, params] of crossOrg) {
+      await expect(client.query(sql, params), constraint).rejects.toThrow(constraint);
+    }
+    // Nor can a parent move to another organization out from under its children.
+    await expect(client.query('UPDATE programs SET organization_id = $1 WHERE id = $2', [other.id, demoProgram]))
+      .rejects.toThrow(/same_org_fkey/);
+    // A finding without a rule has nothing to match (MATCH SIMPLE).
+    await client.query(
+      "INSERT INTO flagged_items (organization_id, program_id, rule_id, patient_ref) VALUES ($1, $2, NULL, 'SYN-0004')",
+      [other.id, otherProgram]
+    );
+  });
+
+  it('rolls back cleanly, keeping every row, and applies again', async () => {
+    await upTo003();
+    await insertLegacyRows();
+    await migrate();
+    const counts = await rowCounts();
+
+    expect(await migrate({ direction: 'down' })).toEqual(['004_org_scoped_data']);
+    expect(await schemaObjects()).toEqual({ columns: [], constraints: [], triggers: [] });
+    const { rows: fn } = await client.query("SELECT 1 FROM pg_proc WHERE proname = 'fill_legacy_organization_id'");
+    expect(fn).toEqual([]);
+    expect(await rowCounts()).toEqual(counts);
+
+    expect(await migrate()).toEqual(['004_org_scoped_data']);
+    expect(await orgSlugsByTable()).toEqual(everyTableIs(['demo']));
+  });
+
+  it('refuses to roll back while another organization exists, even one with no data, and changes nothing', async () => {
+    await migrate();
+    await insertLegacyRows();
+    await client.query("INSERT INTO organizations (name, slug) VALUES ('Other', 'other')");
+    const before = await schemaObjects();
+    expect(before.triggers).toHaveLength(ORG_DATA_TABLES.length);
+
+    await expect(migrate({ direction: 'down' })).rejects.toThrow(/Refusing to roll back 004_org_scoped_data/);
+
+    expect(await appliedMigrations()).toEqual(ALL_MIGRATIONS);
+    expect(await schemaObjects()).toEqual(before);
+    expect(await orgSlugsByTable()).toEqual(everyTableIs(['demo']));
+  });
+
+  it('gives up after its lock timeout instead of queueing behind live traffic, and changes nothing', async () => {
+    await upTo003();
+    // A long-running transaction from the live app holding a lock on one table.
+    const app = new Client(scratchConfig);
+    await app.connect();
+    try {
+      await app.query('BEGIN');
+      await app.query('LOCK TABLE audit_events IN ACCESS SHARE MODE');
+
+      const started = Date.now();
+      await expect(migrate()).rejects.toThrow(/lock timeout/);
+      expect(Date.now() - started).toBeLessThan(15000);
+    } finally {
+      await app.query('ROLLBACK').catch(() => {});
+      await app.end();
+    }
+    expect(await appliedMigrations()).toEqual(migrationsTo('003_organizations'));
+    expect(await orgColumns()).toEqual([]);
+  }, 30000);
 });

@@ -12,13 +12,17 @@ const PREVIEW_MAX_BYTES = 1024 * 1024;
 // (server/services/sqlSandbox.js): a read-only login that can read only
 // allowlisted tables, inside a READ ONLY transaction, with a time limit and a
 // row and byte cap enforced by Postgres.
-async function previewRule(sqlQuery) {
+//
+// organizationId is the caller's organization (from the session). The sandbox
+// refuses to run unless every row it could read belongs to it (D13).
+async function previewRule(sqlQuery, { organizationId } = {}) {
   const validation = isReadOnlyQuery(sqlQuery);
   if (!validation.ok) {
     throw new SandboxError(400, validation.reason);
   }
 
   const rows = await runReadOnlyQuery(sqlQuery, {
+    organizationId,
     rowLimit: PREVIEW_ROW_LIMIT,
     timeoutMs: PREVIEW_TIMEOUT_MS,
     maxBytes: PREVIEW_MAX_BYTES,

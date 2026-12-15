@@ -72,7 +72,12 @@ async function addNote(req, res) {
     const item = await FlaggedItem.getById(id);
     if (!item) return res.status(404).json({ error: 'Flagged item not found' });
 
-    const created = await InternalNote.create({ flaggedItemId: id, author: req.user.full_name, note: note.trim() });
+    const created = await InternalNote.create({
+      organizationId: req.membership.organizationId,
+      flaggedItemId: id,
+      author: req.user.full_name,
+      note: note.trim(),
+    });
     res.status(201).json(created);
   } catch (err) {
     console.error(err);

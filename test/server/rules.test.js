@@ -152,9 +152,9 @@ describe('rule preview', () => {
       ? program
       : await createProgram({ name: programName, fullName: `${programName} program` });
     await pool.query(
-      `INSERT INTO flagged_items (patient_ref, program_id, title, criteria_matched, estimated_dollar_value, encounter_date)
-       VALUES ('SYN-0001', $1, 'Test finding', 'criteria', 123.45, '2026-01-15')`,
-      [seeded.id]
+      `INSERT INTO flagged_items (organization_id, patient_ref, program_id, title, criteria_matched, estimated_dollar_value, encounter_date)
+       VALUES ($2, 'SYN-0001', $1, 'Test finding', 'criteria', 123.45, '2026-01-15')`,
+      [seeded.id, seeded.organization_id]
     );
 
     const res = await preview(RULE_DEFS[programName].sqlQuery);

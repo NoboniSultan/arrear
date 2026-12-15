@@ -218,11 +218,19 @@ function buildChecklist(programName, item, dates) {
   ];
 }
 
+// Everything seeded belongs to the "demo" organization (migration 003 creates
+// it; `npm run seed` runs migrations first). Exported for test/server/seed.test.js.
 async function seed() {
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
+
+    const { rows: demoRows } = await client.query("SELECT id FROM organizations WHERE slug = 'demo'");
+    if (!demoRows.length) {
+      throw new Error('The "demo" organization does not exist. Run `npm run migrate:up` (migration 003 creates it), or recreate it by hand.');
+    }
+    const orgId = demoRows[0].id;
 
     // Idempotent re-seed: wipe and restart identities so re-running this
     // script during development doesn't pile up duplicate rows.
@@ -233,31 +241,32 @@ async function seed() {
     const { rows: programs } = await client.query(
       `
       INSERT INTO programs
-        (name, full_name, description, rules_version, last_updated, status,
+        (organization_id, name, full_name, description, rules_version, last_updated, status,
          min_estimated_value, encounter_lookback_months, detection_run_schedule,
          require_coder_review, reflag_on_amendment, email_digest_enabled)
       VALUES
-        ('MIPS', 'MIPS quality & interoperability',
+        ($1, 'MIPS', 'MIPS quality & interoperability',
          'Merit-based Incentive Payment System — CMS quality reporting program affecting Medicare Part B reimbursement.',
          '2026.2', now(), 'active', 25, 24, 'Nightly, 06:00', true, true, false),
-        ('HCC', 'HCC risk adjustment',
+        ($1, 'HCC', 'HCC risk adjustment',
          'Hierarchical Condition Category coding — risk-adjustment model affecting Medicare Advantage/ACO payment accuracy.',
          '2026.1', now(), 'active', 25, 24, 'Nightly, 06:00', true, true, false)
       RETURNING id, name
-      `
+      `,
+      [orgId]
     );
     const programByName = Object.fromEntries(programs.map((p) => [p.name, p.id]));
 
     await client.query(
       `
-      INSERT INTO rule_set_changes (program_id, version, change_date, description)
+      INSERT INTO rule_set_changes (organization_id, program_id, version, change_date, description)
       VALUES
-        ($1, '2026.2', '2026-08-04', 'Quality 236 numerator now accepts a home blood pressure reading recorded by the patient.'),
-        ($1, '2026.1', '2026-02-12', 'Promoting Interoperability measure set updated to 2026 performance period requirements.'),
-        ($2, '2026.1', '2026-07-01', 'Migrated to the CMS V28 model. 41 conditions reweighted; 6 removed from the model.'),
-        ($2, '2025.4', '2025-11-03', 'Chronic kidney disease staging codes remapped ahead of the V28 transition.')
+        ($3, $1, '2026.2', '2026-08-04', 'Quality 236 numerator now accepts a home blood pressure reading recorded by the patient.'),
+        ($3, $1, '2026.1', '2026-02-12', 'Promoting Interoperability measure set updated to 2026 performance period requirements.'),
+        ($3, $2, '2026.1', '2026-07-01', 'Migrated to the CMS V28 model. 41 conditions reweighted; 6 removed from the model.'),
+        ($3, $2, '2025.4', '2025-11-03', 'Chronic kidney disease staging codes remapped ahead of the V28 transition.')
       `,
-      [programByName.MIPS, programByName.HCC]
+      [programByName.MIPS, programByName.HCC, orgId]
     );
 
     const ruleByProgram = {};
@@ -266,21 +275,21 @@ async function seed() {
 
       const { rows: ruleRows } = await client.query(
         `
-        INSERT INTO rules (program_id, name, description, sql_query, version, status, created_by, updated_at)
-        VALUES ($1, $2, $3, $4, 1, 'active', $5, now())
+        INSERT INTO rules (organization_id, program_id, name, description, sql_query, version, status, created_by, updated_at)
+        VALUES ($6, $1, $2, $3, $4, 1, 'active', $5, now())
         RETURNING id
         `,
-        [programId, def.name, def.description, def.sqlQuery, RULE_AUTHOR]
+        [programId, def.name, def.description, def.sqlQuery, RULE_AUTHOR, orgId]
       );
       const ruleId = ruleRows[0].id;
       ruleByProgram[programName] = ruleId;
 
       await client.query(
         `
-        INSERT INTO rule_versions (rule_id, version, sql_query, change_notes, finalized_by)
-        VALUES ($1, 1, $2, 'Initial version, reviewed and approved.', $3)
+        INSERT INTO rule_versions (organization_id, rule_id, version, sql_query, change_notes, finalized_by)
+        VALUES ($4, $1, 1, $2, 'Initial version, reviewed and approved.', $3)
         `,
-        [ruleId, def.sqlQuery, RULE_APPROVER]
+        [ruleId, def.sqlQuery, RULE_APPROVER, orgId]
       );
 
       await client.query(
@@ -367,11 +376,12 @@ async function seed() {
           created_at, submitted_at, encounter_date, provider, claim_number, submit_by_date,
           assignee, rule_set_version, narrative, sources, raf_delta, plan_benchmark_annual,
           months_remaining_in_year, contract_share_pct, as_submitted_code, as_submitted_description,
-          as_submitted_raf, proposed_code, proposed_description, proposed_raf, rule_id, rule_version
+          as_submitted_raf, proposed_code, proposed_description, proposed_raf, rule_id, rule_version,
+          organization_id
         )
         VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-          $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
+          $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29
         )
         RETURNING id, program_id, program_id AS "programId", estimated_dollar_value, status
         `,
@@ -381,7 +391,7 @@ async function seed() {
           item.assignee, item.ruleSetVersion, item.narrative, item.sources, item.rafDelta, item.planBenchmarkAnnual,
           item.monthsRemainingInYear, item.contractSharePct, item.asSubmittedCode, item.asSubmittedDescription,
           item.asSubmittedRaf, item.proposedCode, item.proposedDescription, item.proposedRaf,
-          item.ruleId, item.ruleVersion,
+          item.ruleId, item.ruleVersion, orgId,
         ]
       );
       insertedItems.push({ ...rows[0], programName: item.programName, assignee: item.assignee, checklist: item.checklist, createdAt: item.createdAt });
@@ -392,29 +402,29 @@ async function seed() {
       for (const row of item.checklist) {
         await client.query(
           `
-          INSERT INTO criteria_checklist (flagged_item_id, criterion, evidence_found, source_label, met, sort_order)
-          VALUES ($1, $2, $3, $4, true, $5)
+          INSERT INTO criteria_checklist (organization_id, flagged_item_id, criterion, evidence_found, source_label, met, sort_order)
+          VALUES ($6, $1, $2, $3, $4, true, $5)
           `,
-          [item.id, row.criterion, row.evidenceFound, row.sourceLabel, sortOrder]
+          [item.id, row.criterion, row.evidenceFound, row.sourceLabel, sortOrder, orgId]
         );
         sortOrder += 1;
       }
 
       await client.query(
         `
-        INSERT INTO audit_events (flagged_item_id, event_type, description, actor, occurred_at)
-        VALUES ($1, 'detected', 'Flag surfaced by detection run', $2, $3)
+        INSERT INTO audit_events (organization_id, flagged_item_id, event_type, description, actor, occurred_at)
+        VALUES ($4, $1, 'detected', 'Flag surfaced by detection run', $2, $3)
         `,
-        [item.id, `${item.programName} v${item.programName === 'MIPS' ? '2026.2' : '2026.1'}`, item.createdAt]
+        [item.id, `${item.programName} v${item.programName === 'MIPS' ? '2026.2' : '2026.1'}`, item.createdAt, orgId]
       );
 
       if (item.assignee) {
         await client.query(
           `
-          INSERT INTO audit_events (flagged_item_id, event_type, description, actor, occurred_at)
-          VALUES ($1, 'assigned', $2, $3, $4)
+          INSERT INTO audit_events (organization_id, flagged_item_id, event_type, description, actor, occurred_at)
+          VALUES ($5, $1, 'assigned', $2, $3, $4)
           `,
-          [item.id, `Assigned to ${item.assignee}`, ADMIN_ACTOR, addDays(item.createdAt, 0)]
+          [item.id, `Assigned to ${item.assignee}`, ADMIN_ACTOR, addDays(item.createdAt, 0), orgId]
         );
       }
     }
@@ -429,14 +439,15 @@ async function seed() {
 
       await client.query(
         `
-        INSERT INTO internal_notes (flagged_item_id, author, note, created_at)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO internal_notes (organization_id, flagged_item_id, author, note, created_at)
+        VALUES ($5, $1, $2, $3, $4)
         `,
         [
           item.id,
           item.assignee,
           'Documentation supports the criteria above; confirmed with the provider that no addendum is needed before submission.',
           addDays(item.createdAt, 1),
+          orgId,
         ]
       );
     }
@@ -502,11 +513,16 @@ async function seed() {
     throw err;
   } finally {
     client.release();
-    await pool.end();
   }
 }
 
-seed().catch((err) => {
-  console.error('Seeding failed:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  seed()
+    .catch((err) => {
+      console.error('Seeding failed:', err);
+      process.exitCode = 1;
+    })
+    .finally(() => pool.end());
+}
+
+module.exports = { seed };

@@ -1,4 +1,5 @@
 const pool = require('../config/db');
+const { assertOrganizationId } = require('./organizationId');
 
 async function getAll({ programId, status } = {}) {
   const conditions = [];
@@ -41,16 +42,23 @@ async function getById(id) {
   return rows[0];
 }
 
-async function create({ programId, name, description, sqlQuery, createdBy }) {
+// The program must belong to the caller's organization: the INSERT ... SELECT
+// inserts nothing otherwise, and the caller gets null (a 400, never a row in
+// someone else's program). The composite foreign key from migration 004 is the
+// database's own backstop for the same rule.
+async function create({ organizationId, programId, name, description, sqlQuery, createdBy }) {
+  assertOrganizationId(organizationId);
   const { rows } = await pool.query(
     `
-    INSERT INTO rules (program_id, name, description, sql_query, version, status, created_by)
-    VALUES ($1, $2, $3, $4, 1, 'draft', $5)
+    INSERT INTO rules (organization_id, program_id, name, description, sql_query, version, status, created_by)
+    SELECT p.organization_id, p.id, $3, $4, $5, 1, 'draft', $6
+      FROM programs p
+     WHERE p.id = $1 AND p.organization_id = $2
     RETURNING *
     `,
-    [programId, name, description, sqlQuery, createdBy]
+    [programId, organizationId, name, description, sqlQuery, createdBy]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
 // Only touches fields that were actually passed — the controller is

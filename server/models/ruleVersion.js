@@ -1,14 +1,18 @@
 const pool = require('../config/db');
+const { assertOrganizationId } = require('./organizationId');
 
 // Permanent history — rows here are never updated or deleted after insert.
-async function create({ ruleId, version, sqlQuery, changeNotes, finalizedBy }) {
+// organizationId is the caller's (from the session). If the rule belongs to
+// another organization, the composite foreign key rejects the insert.
+async function create({ organizationId, ruleId, version, sqlQuery, changeNotes, finalizedBy }) {
+  assertOrganizationId(organizationId);
   const { rows } = await pool.query(
     `
-    INSERT INTO rule_versions (rule_id, version, sql_query, change_notes, finalized_by)
-    VALUES ($1, $2, $3, $4, $5)
+    INSERT INTO rule_versions (organization_id, rule_id, version, sql_query, change_notes, finalized_by)
+    VALUES ($1, $2, $3, $4, $5, $6)
     RETURNING *
     `,
-    [ruleId, version, sqlQuery, changeNotes, finalizedBy]
+    [organizationId, ruleId, version, sqlQuery, changeNotes, finalizedBy]
   );
   return rows[0];
 }

@@ -18,6 +18,7 @@ add a new entry that supersedes the old one. Don't edit history.
 | D10 | Vitest + Supertest + real Postgres; pytest for Python | 2026-12-04 |
 | D11 | `recovery_summary` becomes a view derived from findings | 2026-12-04 |
 | D12 | Delete the duplicate screenshots zip | 2026-12-04 |
+| D13 | Organization data: composite keys and a transitional trigger; the sandbox refuses mixed-organization data until reads are scoped | 2026-12-15 |
 
 ---
 
@@ -157,7 +158,7 @@ middleware arrays. The README already promises a second reviewer, and now the co
   model keeps out.
 - **Sandbox.** The sandbox guard now refuses any readable table outside an allowlist, instead
   of checking three named auth tables.
-- **Next:** `organization_id` on the data tables and org-scoped queries.
+- **Next:** `organization_id` on the data tables and org-scoped queries (part 2: D13).
 
 ## D9: Fix preview and CSRF holes now
 
@@ -221,3 +222,66 @@ available in git history and the `v1.0-prototype` tag.
 **Implemented 2026-12-07 (`chore/remove-zip`).** Verified first that all four PNGs match
 `export/` byte for byte (SHA-256). `*.zip` is now in `.gitignore`. History was deliberately not
 rewritten: the 2.6 MB stays in old commits, which keeps the tag and every commit id intact.
+
+## D13: Organization data: composite keys, a transitional trigger, and an interim sandbox rule
+
+**Decision.**
+- **Migration 004** adds `organization_id INTEGER NOT NULL REFERENCES organizations(id)`, with
+  **no default**, to `programs`, `rules`, `rule_versions`, `flagged_items`, `criteria_checklist`,
+  `internal_notes`, `rule_set_changes` and `audit_events`. Existing rows are backfilled into
+  `demo`.
+- **Composite foreign keys.** Every parent link includes the organization, for example
+  `rules (program_id, organization_id) → programs (id, organization_id)`. The database itself
+  refuses a child row whose parent belongs to another organization, whatever the code does.
+  The parents carry `UNIQUE (id, organization_id)` as the key target.
+- **No column (yet)** on `rule_reviews`, `review_log` or `recovery_summary`. D4 replaces the
+  first two with one `reviews` table that has its own `organization_id`, and D11 replaces
+  `recovery_summary` with a view. Until then they are reached through their parent's id (rule,
+  flagged item, program), and the scoped-reads PR must scope them through that parent.
+- **Writes take the organization from the session** (`req.membership.organizationId`), never
+  from the request body. `POST /api/rules` creates the rule only if the program is in the
+  caller's organization (400 `Program not found` otherwise, the same answer as a missing
+  program).
+- **A transitional trigger.** `fill_legacy_organization_id()` runs BEFORE INSERT on the eight
+  tables. It fills in `demo` only for an insert that leaves `organization_id` out, and only
+  while `demo` is the only organization. Otherwise the insert fails like a NOT NULL violation.
+  A later contract migration drops it.
+- **Interim sandbox rule.** Rule preview SQL is not scoped by organization yet. So
+  `sqlSandbox.run()` now requires the caller's `organizationId`. It refuses (503) unless every
+  row of every allowlisted table (`flagged_items`, `programs`) belongs to that organization, or
+  the table is empty. The check and the analyst's query run in one
+  `REPEATABLE READ READ ONLY` transaction, so the query sees exactly the rows the check saw.
+
+**Why.**
+- *Trigger, not a DEFAULT.* Render runs migrations while the previous build is still serving,
+  and that build (and a code rollback) inserts without `organization_id`. A DEFAULT would keep
+  those inserts working, but it would also quietly put every future row that forgot its
+  organization into `demo`, forever, even after a second organization exists. The trigger keeps
+  the old build working only while guessing is safe (one organization). After that, a missing
+  organization is an error, not a wrong answer. The cost is one more object for the contract
+  migration to drop.
+- *Composite keys, not only application checks.* An application check has to be remembered
+  on every insert path, including ones not written yet (the rule runner, ingestion). The key
+  can't be forgotten. The cost is a redundant unique index on three small parent tables.
+- *Refuse mixed data rather than filter it.* Filtering untrusted SQL needs a mechanism the SQL
+  can't switch off, such as row-level security keyed on something `set_config` can't forge,
+  per-organization views, or per-organization schemas. That design deserves its own PR and
+  tests. Refusing is simple, fails closed, and is exactly right while the database holds one
+  organization's data, which is every deployment today.
+
+**Known residual (accepted for now).** Postgres statistics are not covered by the check.
+`pg_stats` (most common values and histogram bounds of columns the sandbox can read) and
+`pg_class.reltuples` (approximate row counts) describe the whole table. While another
+organization's rows exist, the sandbox refuses to run, so they can't be read. But after those
+rows are deleted, the statistics still describe them until the table is analyzed again.
+Runbook: after removing another organization's data, run `ANALYZE programs, flagged_items;`
+(DEPLOY.md, "Upgrading to migration 004"). The real fix arrives with scoped sandbox SQL.
+
+**Rollback.** 004's Down refuses while any organization other than `demo` exists, even one with
+no data yet. `organization_id` is the only record of which rows belong to whom, so dropping it
+would merge their data with `demo`'s.
+
+**Implemented 2026-12-15 (`feature/org-data-schema`).** Reads are not scoped yet. That is the
+next PR (`feature/org-scoped-reads`): every model read, aggregate and audit query takes the
+caller's organization, and other organizations' ids answer 404.
+

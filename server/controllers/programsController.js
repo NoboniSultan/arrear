@@ -16,7 +16,10 @@ async function create(req, res) {
     if (!name || !fullName) {
       return res.status(400).json({ error: 'name and fullName are required' });
     }
-    const program = await Program.create({ name, fullName, description, rulesVersion });
+    // The new program belongs to the caller's organization (from the session).
+    const program = await Program.create({
+      organizationId: req.membership.organizationId, name, fullName, description, rulesVersion,
+    });
     res.status(201).json(program);
   } catch (err) {
     console.error(err);

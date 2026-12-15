@@ -130,6 +130,31 @@ UPDATE users u SET is_active = false
 ```
 The second statement can't be undone automatically, so note who it changes.
 
+**Upgrading to migration 004 (organization data):** every existing program,
+rule, rule version, flagged item, checklist row, note, rule-set change and audit
+event is backfilled into the `demo` organization. Nothing changes for users.
+- **During the deploy.** Render runs the migration while the previous build is
+  still serving. That build inserts without `organization_id`, and a
+  transitional trigger fills in `demo` for it, as long as `demo` is the only
+  organization. Once a second organization exists, such an insert fails instead
+  of guessing.
+- **If the migration fails with "canceling statement due to lock timeout"**, a
+  long request was holding a table. The migration waits at most 5 seconds for a
+  lock (so it never stalls live traffic behind it). Nothing was changed: redeploy.
+- **Rule preview** now refuses (503, "unavailable") whenever `programs` or
+  `flagged_items` hold rows of more than one organization, because preview SQL
+  isn't scoped by organization yet (D13). With only `demo`, previews work as before.
+- **After removing another organization's data**, run
+  `ANALYZE programs, flagged_items;` in the Neon SQL Editor. Otherwise Postgres's
+  statistics, which any role can read, still describe the deleted rows (D13).
+- **Rolling back.** The previous build runs fine on 004 (the trigger covers its
+  inserts), so a code rollback needs nothing. Rolling the *migration* back
+  (`npm run migrate:down`) is refused while any organization other than `demo`
+  exists, because `organization_id` is the only record of whose data is whose.
+  If you really need it, first delete those organizations' data and memberships,
+  then the organizations, by hand. Note: rolling back 003 as well also requires
+  `demo` to be the only organization.
+
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
 ### Rule preview's read-only login (do this once, after migrations have run)
@@ -192,7 +217,7 @@ repeat step 6. Don't drop `arrear_readonly`: it holds the migration's grants, an
 a redeploy will not re-run migration 002 (it's already recorded as applied).
 Don't try to rebuild it by rolling migrations back on production either:
 - `npm run migrate:down` undoes only the newest migration, which is no longer 002;
-- rolling back 003 is refused once organizations hold data that a rollback would lose.
+- rolling back 003 or 004 is refused once organizations hold data that a rollback would lose.
 
 If the role really has to be rebuilt, fix it forward with a new migration that
 re-creates the role and repeats 002's grants.

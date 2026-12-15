@@ -1,0 +1,188 @@
+// Every row the app inserts belongs to the session's organization (migration
+// 004, D13), and a rule can only be created in a program of that organization.
+// Reads are not scoped yet (feature/org-scoped-reads): these tests cover
+// writes, and the sandbox's refusal while another organization has data.
+
+import { describe, it, expect, beforeEach, afterAll } from 'vitest';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {
+  pool,
+  resetDb,
+  createUser,
+  createOrganization,
+  loginAs,
+  createProgram,
+} = require('../helpers/server.cjs');
+const { endDefaultSandbox } = require('../../server/services/sqlSandbox.js');
+const Program = require('../../server/models/program.js');
+const Rule = require('../../server/models/rule.js');
+const RuleVersion = require('../../server/models/ruleVersion.js');
+const InternalNote = require('../../server/models/internalNote.js');
+
+let orgA;
+let orgB;
+let analystA;
+let ownerA;
+let agentA;
+let ownerAgentA;
+
+beforeEach(async () => {
+  await resetDb();
+  orgA = await createOrganization({ slug: 'org-a' });
+  orgB = await createOrganization({ slug: 'org-b' });
+  analystA = await createUser({ role: 'analyst', organization: orgA });
+  ownerA = await createUser({ role: 'owner', organization: orgA });
+  agentA = await loginAs(analystA);
+  ownerAgentA = await loginAs(ownerA);
+});
+
+afterAll(async () => {
+  await endDefaultSandbox();
+  await pool.end();
+});
+
+async function orgOf(table, id) {
+  const { rows } = await pool.query(`SELECT organization_id FROM ${table} WHERE id = $1`, [id]);
+  return rows[0]?.organization_id;
+}
+
+async function count(table) {
+  const { rows } = await pool.query(`SELECT count(*)::int AS n FROM ${table}`);
+  return rows[0].n;
+}
+
+async function flaggedItemIn(org) {
+  const program = await createProgram({ organization: org, name: `P-${org.slug}` });
+  const { rows } = await pool.query(
+    `INSERT INTO flagged_items (organization_id, program_id, patient_ref, title)
+     VALUES ($1, $2, 'SYN-0001', 'Finding') RETURNING id`,
+    [org.id, program.id]
+  );
+  return rows[0].id;
+}
+
+describe('inserts take the organization from the session', () => {
+  it('creates a program in the session organization, whatever the body says', async () => {
+    const res = await agentA
+      .post('/api/programs')
+      .send({ name: 'NEW', fullName: 'New program', organizationId: orgB.id, organization_id: orgB.id });
+    expect(res.status).toBe(201);
+    expect(res.body.organization_id).toBe(orgA.id);
+    expect(await orgOf('programs', res.body.id)).toBe(orgA.id);
+  });
+
+  it('creates a rule in the session organization', async () => {
+    const program = await createProgram({ organization: orgA });
+    const res = await agentA
+      .post('/api/rules')
+      .send({ programId: program.id, name: 'R', sqlQuery: 'SELECT 1', organizationId: orgB.id });
+    expect(res.status).toBe(201);
+    expect(res.body.organization_id).toBe(orgA.id);
+  });
+
+  it('accepts programId as a digit string (the rules page sends the URL parameter)', async () => {
+    const program = await createProgram({ organization: orgA });
+    const res = await agentA.post('/api/rules').send({ programId: String(program.id), name: 'R', sqlQuery: 'SELECT 1' });
+    expect(res.status).toBe(201);
+    expect(res.body.program_id).toBe(program.id);
+  });
+
+  it('refuses a rule in another organization\'s program with 400 and inserts nothing', async () => {
+    const programB = await createProgram({ organization: orgB });
+    const res = await agentA.post('/api/rules').send({ programId: programB.id, name: 'R', sqlQuery: 'SELECT 1' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Program not found');
+    expect(await count('rules')).toBe(0);
+  });
+
+  it('answers a missing program exactly like another organization\'s', async () => {
+    const res = await agentA.post('/api/rules').send({ programId: 999999, name: 'R', sqlQuery: 'SELECT 1' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Program not found');
+  });
+
+  it.each([
+    ['a word', 'abc'],
+    ['zero', 0],
+    ['a negative number', -1],
+    ['a fraction', 1.5],
+    ['a number beyond int4', 2 ** 31],
+    ['a padded string', ' 1'],
+    ['an array', [1]],
+  ])('refuses programId that is %s with 400', async (_label, programId) => {
+    const res = await agentA.post('/api/rules').send({ programId, name: 'R', sqlQuery: 'SELECT 1' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/programId/);
+    expect(await count('rules')).toBe(0);
+  });
+
+  it('stamps an internal note with the session organization', async () => {
+    const itemId = await flaggedItemIn(orgA);
+    const res = await agentA.post(`/api/flagged-items/${itemId}/notes`).send({ note: 'Checked.' });
+    expect(res.status).toBe(201);
+    expect(res.body.organization_id).toBe(orgA.id);
+  });
+
+  it('cannot attach a note to another organization\'s flagged item (the database refuses)', async () => {
+    // Reads are not scoped yet, so the item is found; the composite foreign
+    // key from migration 004 still refuses the cross-organization row.
+    const itemB = await flaggedItemIn(orgB);
+    const res = await agentA.post(`/api/flagged-items/${itemB}/notes`).send({ note: 'Cross-org' });
+    expect(res.status).toBe(500);
+    expect(await count('internal_notes')).toBe(0);
+  });
+
+  it('gives an approved rule\'s new version the rule\'s (and session\'s) organization', async () => {
+    const program = await createProgram({ organization: orgA });
+    const created = await agentA.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT 1' });
+    await agentA.post(`/api/rules/${created.body.id}/submit-for-review`);
+    const res = await ownerAgentA.post(`/api/rules/${created.body.id}/review`).send({ action: 'approved' });
+    expect(res.status).toBe(201);
+    const { rows } = await pool.query('SELECT organization_id FROM rule_versions WHERE rule_id = $1', [created.body.id]);
+    expect(rows).toEqual([{ organization_id: orgA.id }]);
+  });
+});
+
+describe('model inserts require an organization', () => {
+  // While "demo" is the only organization, the transitional trigger would
+  // silently file a row without organization_id under demo. The models must
+  // refuse a missing or malformed id before it ever reaches the database.
+  const bad = [['missing', undefined], ['a string', String(1)], ['zero', 0], ['a fraction', 1.5], ['null', null]];
+
+  it.each(bad)('refuses an organizationId that is %s, inserting nothing', async (_label, organizationId) => {
+    // Only "demo" exists, so the trigger WOULD fill it in: only the model check stops it.
+    await resetDb();
+    await createOrganization({ slug: 'demo' });
+    const message = /organizationId must be a positive integer/;
+    await expect(Program.create({ organizationId, name: 'P', fullName: 'P' })).rejects.toThrow(message);
+    await expect(Rule.create({ organizationId, programId: 1, name: 'R', sqlQuery: 'SELECT 1' })).rejects.toThrow(message);
+    await expect(RuleVersion.create({ organizationId, ruleId: 1, version: 1, sqlQuery: 'SELECT 1' })).rejects.toThrow(message);
+    await expect(InternalNote.create({ organizationId, flaggedItemId: 1, author: 'x', note: 'n' })).rejects.toThrow(message);
+    for (const table of ['programs', 'rules', 'rule_versions', 'internal_notes']) {
+      expect(await count(table), table).toBe(0);
+    }
+  });
+});
+
+describe('rule preview while another organization has data (D13)', () => {
+  it('runs when every readable row is the session organization\'s', async () => {
+    const program = await createProgram({ organization: orgA });
+    const rule = await agentA.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT name FROM programs' });
+    const res = await agentA.post(`/api/rules/${rule.body.id}/preview`).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.sampleRows).toEqual([{ name: program.name }]);
+  });
+
+  it('refuses (503) as soon as another organization has a row, without showing it', async () => {
+    const program = await createProgram({ organization: orgA });
+    const rule = await agentA.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT name FROM programs' });
+    await createProgram({ organization: orgB, name: 'SECRET-B' });
+
+    const res = await agentA.post(`/api/rules/${rule.body.id}/preview`).send({});
+
+    expect(res.status).toBe(503);
+    expect(JSON.stringify(res.body)).not.toContain('SECRET-B');
+  });
+});
