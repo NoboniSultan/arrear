@@ -273,9 +273,11 @@ rewritten: the 2.6 MB stays in old commits, which keeps the tag and every commit
 `pg_stats` (most common values and histogram bounds of columns the sandbox can read) and
 `pg_class.reltuples` (approximate row counts) describe the whole table. While another
 organization's rows exist, the sandbox refuses to run, so they can't be read. But after those
-rows are deleted, the statistics still describe them until the table is analyzed again.
-Runbook: after removing another organization's data, run `ANALYZE programs, flagged_items;`
-(DEPLOY.md, "Upgrading to migration 004"). The real fix arrives with scoped sandbox SQL.
+rows are deleted, the statistics still describe them: until the table is analyzed again, and,
+if the table is left empty, even after that (ANALYZE of an empty table keeps the old
+statistics). Runbook (DEPLOY.md, "Upgrading to migration 004"): `ANALYZE programs,
+flagged_items;`, plus `pg_clear_relation_stats` / `pg_clear_attribute_stats` (Postgres 18) for a
+table left empty. The real fix arrives with scoped sandbox SQL.
 
 **Rollback.** 004's Down refuses while any organization other than `demo` exists, even one with
 no data yet. `organization_id` is the only record of which rows belong to whom, so dropping it

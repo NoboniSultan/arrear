@@ -5,7 +5,8 @@
 -- a row whose parent belongs to a different organization. This migration adds
 -- the column, backfills it and enforces it. Scoping every read by it is the
 -- next PR (feature/org-scoped-reads); until then the sandbox refuses to run
--- while its readable tables hold more than one organization's rows (D13).
+-- unless every row of its readable tables belongs to the caller's
+-- organization (D13).
 --
 -- Tables that get organization_id: programs, rules, rule_versions,
 -- flagged_items, criteria_checklist, internal_notes, rule_set_changes,

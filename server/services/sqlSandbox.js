@@ -15,8 +15,9 @@
 //    the allowlist).
 // 3. BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY. READ ONLY is
 //    load-bearing, not a nicety: without it even the sandbox role can write
-//    large objects and change its own settings. REPEATABLE READ makes the
-//    tenancy check (3a) and the analyst's query see the same snapshot.
+//    large objects and change its own settings. REPEATABLE READ fixes one
+//    snapshot at the first query (the guard), so the tenancy check (3a) and
+//    the analyst's query see exactly the same rows.
 // 3a. Tenancy check (D13). Sandboxed SQL is not scoped by organization yet, so
 //    run() refuses unless every row in every allowlisted table belongs to the
 //    caller's organization (or the table is empty). Under READ COMMITTED a row
@@ -261,9 +262,10 @@ function createSandbox(config, { maxConnections = 2, maxMessageBytes = DEFAULT_M
         throw new SandboxError(503, UNAVAILABLE);
       }
 
-      // The first statement that reads data: it fixes the transaction's
-      // snapshot (SET LOCAL above does not), so the guard, this check and the
-      // analyst's query all see the same rows.
+      // The guard above was the transaction's first snapshot-taking statement
+      // (SET LOCAL takes none), so under REPEATABLE READ it fixed the snapshot
+      // that this check and the analyst's query both reuse. Keep the guard (or
+      // any other query) before this check and the DECLARE in the same transaction.
       let tenancy;
       try {
         tenancy = await client.query(TENANCY_SQL);

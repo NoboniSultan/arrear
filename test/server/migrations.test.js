@@ -577,10 +577,12 @@ describe('004_org_scoped_data', () => {
     );
   });
 
+  // Pinned to 004 (like the 003 tests), so a later migration can't turn these
+  // into tests of its own Down.
   it('rolls back cleanly, keeping every row, and applies again', async () => {
     await upTo003();
     await insertLegacyRows();
-    await migrate();
+    expect(await migrate({ count: 1 })).toEqual(['004_org_scoped_data']);
     const counts = await rowCounts();
 
     expect(await migrate({ direction: 'down' })).toEqual(['004_org_scoped_data']);
@@ -589,12 +591,12 @@ describe('004_org_scoped_data', () => {
     expect(fn).toEqual([]);
     expect(await rowCounts()).toEqual(counts);
 
-    expect(await migrate()).toEqual(['004_org_scoped_data']);
+    expect(await migrate({ count: 1 })).toEqual(['004_org_scoped_data']);
     expect(await orgSlugsByTable()).toEqual(everyTableIs(['demo']));
   });
 
   it('refuses to roll back while another organization exists, even one with no data, and changes nothing', async () => {
-    await migrate();
+    await migrateTo('004_org_scoped_data');
     await insertLegacyRows();
     await client.query("INSERT INTO organizations (name, slug) VALUES ('Other', 'other')");
     const before = await schemaObjects();
@@ -602,7 +604,7 @@ describe('004_org_scoped_data', () => {
 
     await expect(migrate({ direction: 'down' })).rejects.toThrow(/Refusing to roll back 004_org_scoped_data/);
 
-    expect(await appliedMigrations()).toEqual(ALL_MIGRATIONS);
+    expect(await appliedMigrations()).toEqual(migrationsTo('004_org_scoped_data'));
     expect(await schemaObjects()).toEqual(before);
     expect(await orgSlugsByTable()).toEqual(everyTableIs(['demo']));
   });

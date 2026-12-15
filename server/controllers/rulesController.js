@@ -175,7 +175,14 @@ async function reviewRule(req, res) {
     }
 
     const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    // Reads are not scoped by organization yet (next PR), but a review is
+    // several writes without a transaction: the composite foreign key on
+    // rule_versions would refuse another organization's rule only after the
+    // review row was written. So check before writing anything, and answer like
+    // a missing rule.
+    if (!rule || rule.organization_id !== req.membership.organizationId) {
+      return res.status(404).json({ error: 'Rule not found' });
+    }
     if (rule.status !== 'in_review') {
       return res.status(409).json({ error: `Only rules that are in_review can be reviewed (current status: ${rule.status}).` });
     }

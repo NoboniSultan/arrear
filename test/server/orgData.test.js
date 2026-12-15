@@ -145,6 +145,25 @@ describe('inserts take the organization from the session', () => {
   });
 });
 
+describe('reviewing another organization\'s rule', () => {
+  it.each(['approved', 'rejected'])('answers 404 to %s and writes nothing', async (action) => {
+    const ownerB = await createUser({ role: 'owner', organization: orgB });
+    const agentB = await loginAs(ownerB);
+    const programB = await createProgram({ organization: orgB });
+    const created = await agentB.post('/api/rules').send({ programId: programB.id, name: 'B rule', sqlQuery: 'SELECT 1' });
+    expect((await agentB.post(`/api/rules/${created.body.id}/submit-for-review`)).status).toBe(200);
+
+    const res = await ownerAgentA.post(`/api/rules/${created.body.id}/review`).send({ action, notes: 'from A' });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('Rule not found');
+    expect(await count('rule_reviews')).toBe(0);
+    expect(await count('rule_versions')).toBe(0);
+    const { rows } = await pool.query('SELECT status, version FROM rules WHERE id = $1', [created.body.id]);
+    expect(rows).toEqual([{ status: 'in_review', version: 1 }]);
+  });
+});
+
 describe('model inserts require an organization', () => {
   // While "demo" is the only organization, the transitional trigger would
   // silently file a row without organization_id under demo. The models must

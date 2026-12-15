@@ -41,9 +41,24 @@ describe('db/seed.js', () => {
   });
 
   it('fails, changing nothing, when "demo" does not exist', async () => {
-    await createOrganization({ slug: 'other' });
+    const other = await createOrganization({ slug: 'other' });
+    // Rows the seed's TRUNCATE would remove if it ran before the check (or
+    // outside the transaction).
+    const { rows: [program] } = await pool.query(
+      "INSERT INTO programs (organization_id, name, full_name) VALUES ($1, 'KEEP', 'Keep me') RETURNING id",
+      [other.id]
+    );
+    await pool.query(
+      `INSERT INTO flagged_items (organization_id, program_id, patient_ref, title) VALUES ($1, $2, 'SYN-0001', 'Keep')`,
+      [other.id, program.id]
+    );
+
     await expect(seed()).rejects.toThrow(/"demo" organization does not exist/);
-    const { rows } = await pool.query('SELECT count(*)::int AS n FROM programs');
-    expect(rows[0].n).toBe(0);
+
+    const { rows } = await pool.query(
+      'SELECT (SELECT count(*)::int FROM programs) AS programs, (SELECT count(*)::int FROM flagged_items) AS items, ' +
+        '(SELECT count(*)::int FROM rules) AS rules'
+    );
+    expect(rows).toEqual([{ programs: 1, items: 1, rules: 0 }]);
   });
 });
