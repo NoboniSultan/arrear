@@ -18,7 +18,7 @@ export function DetectionSettingsCard({ programs, onUpdate }) {
     <Card>
       <div className={styles.header}>
         <span className="mono-label">Detection settings</span>
-        <select className={styles.programSelect} value={program.id} onChange={(e) => setSelectedId(Number(e.target.value))}>
+        <select className={styles.programSelect} value={program.id} onChange={(e) => setSelectedId(e.target.value)}>
           {programs.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
       </div>

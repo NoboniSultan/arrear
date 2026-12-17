@@ -17,11 +17,11 @@ export function RulesPage() {
   const navigate = useNavigate();
   const { programs } = usePrograms();
   const { rules, loading } = useRules({ program_id: programId });
-  const program = programs.find((p) => String(p.id) === programId);
+  const program = programs.find((p) => p.id === programId);
 
   async function handleAddRule() {
     const rule = await createRule({
-      programId: Number(programId),
+      programId,
       name: 'New rule',
       description: '',
       sqlQuery: '-- Write a SELECT-only detection query\nSELECT * FROM flagged_items LIMIT 10',

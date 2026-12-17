@@ -1,7 +1,7 @@
 const FlaggedItem = require('../models/flaggedItem');
 const ollamaService = require('../services/ollamaService');
 const { scopeOf } = require('../models/scope');
-const { parseId } = require('./params');
+const { parsePublicId } = require('./params');
 
 // Prompt template for turning one flagged item into a plain-language report
 // a human reviewer can quickly act on. Kept deliberately narrow — the model
@@ -26,7 +26,7 @@ async function generateReport(req, res) {
   try {
     // Scoped like every read: another organization's item is never put in a
     // prompt, and answers exactly like a missing one.
-    const id = parseId(req.params.flaggedItemId);
+    const id = parsePublicId(req.params.flaggedItemId);
     const item = id && (await FlaggedItem.getById(scopeOf(req), id));
     if (!item) return res.status(404).json({ error: 'Flagged item not found' });
 

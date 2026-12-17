@@ -77,7 +77,7 @@ describe('a refused request changes nothing', () => {
 
   it('a cross-site form POST cannot archive a rule', async () => {
     const program = await createProgram();
-    const rule = (await agent.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT 1' })).body;
+    const rule = (await agent.post('/api/rules').send({ programId: program.public_id, name: 'R', sqlQuery: 'SELECT 1' })).body;
 
     const res = await request(app)
       .post(`/api/rules/${rule.id}/archive`)
@@ -86,7 +86,7 @@ describe('a refused request changes nothing', () => {
       .send('x=1');
     expect(res.status).toBe(403);
 
-    const { rows } = await pool.query('SELECT status FROM rules WHERE id = $1', [rule.id]);
+    const { rows } = await pool.query('SELECT status FROM rules WHERE public_id = $1', [rule.id]);
     expect(rows[0].status).toBe('draft');
   });
 

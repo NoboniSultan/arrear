@@ -1,6 +1,6 @@
 const Program = require('../models/program');
 const { scopeOf } = require('../models/scope');
-const { parseId } = require('./params');
+const { parsePublicId } = require('./params');
 
 async function list(req, res) {
   try {
@@ -33,7 +33,7 @@ async function create(req, res) {
 async function updateSettings(req, res) {
   try {
     const scope = scopeOf(req);
-    const id = parseId(req.params.id);
+    const id = parsePublicId(req.params.id);
     const program = id && (await Program.getById(scope, id));
     if (!program) return res.status(404).json({ error: 'Program not found' });
 

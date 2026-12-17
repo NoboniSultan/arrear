@@ -23,7 +23,7 @@ beforeAll(async () => {
   await resetDb();
   const program = await createProgram();
   const author = await loginAs(await createUser({ role: 'analyst' }));
-  const res = await author.post('/api/rules').send({ programId: program.id, name: 'Rule', sqlQuery: 'SELECT 1' });
+  const res = await author.post('/api/rules').send({ programId: program.public_id, name: 'Rule', sqlQuery: 'SELECT 1' });
   rule = res.body;
 });
 

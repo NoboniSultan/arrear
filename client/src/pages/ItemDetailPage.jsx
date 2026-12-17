@@ -46,8 +46,9 @@ export function ItemDetailPage() {
     <>
       <TopBar breadcrumb={['Flagged items', 'Assigned to me', item.patient_ref]}>
         <span className="mono-label">Item {item.position} of {item.totalCount}</span>
-        <button className={styles.navArrow} disabled={Number(id) <= 1} onClick={() => navigate(`/flagged-items/${Number(id) - 1}`)}>‹</button>
-        <button className={styles.navArrow} disabled={Number(id) >= item.totalCount} onClick={() => navigate(`/flagged-items/${Number(id) + 1}`)}>›</button>
+        {/* Ids are random (D15), so the server says which items are next to this one. */}
+        <button className={styles.navArrow} disabled={!item.prevId} onClick={() => navigate(`/flagged-items/${item.prevId}`)}>‹</button>
+        <button className={styles.navArrow} disabled={!item.nextId} onClick={() => navigate(`/flagged-items/${item.nextId}`)}>›</button>
       </TopBar>
 
       <div className={styles.page}>

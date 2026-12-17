@@ -2,7 +2,7 @@ const FlaggedItem = require('../models/flaggedItem');
 const ReviewLog = require('../models/reviewLog');
 const InternalNote = require('../models/internalNote');
 const { scopeOf } = require('../models/scope');
-const { parseId, optionalString, optionalInteger, optionalNumber, optionalChoice, optionalChoiceList } = require('./params');
+const { parsePublicId, optionalString, optionalInteger, optionalNumber, optionalChoice, optionalChoiceList } = require('./params');
 
 const VALID_STATUSES = ['new', 'reviewed', 'submitted', 'rejected'];
 const NOT_FOUND = { error: 'Flagged item not found' };
@@ -52,7 +52,7 @@ async function list(req, res) {
 // Another organization's item answers exactly like a missing one.
 async function getOne(req, res) {
   try {
-    const id = parseId(req.params.id);
+    const id = parsePublicId(req.params.id);
     const item = id && (await FlaggedItem.getById(scopeOf(req), id));
     if (!item) return res.status(404).json(NOT_FOUND);
     res.json(item);
@@ -76,7 +76,7 @@ async function review(req, res) {
     }
 
     const scope = scopeOf(req);
-    const id = parseId(req.params.id);
+    const id = parsePublicId(req.params.id);
     const item = id && (await FlaggedItem.getById(scope, id));
     if (!item) return res.status(404).json(NOT_FOUND);
 
@@ -107,7 +107,7 @@ async function addNote(req, res) {
     }
 
     const scope = scopeOf(req);
-    const id = parseId(req.params.id);
+    const id = parsePublicId(req.params.id);
     const item = id && (await FlaggedItem.getById(scope, id));
     if (!item) return res.status(404).json(NOT_FOUND);
 
@@ -116,6 +116,7 @@ async function addNote(req, res) {
       author: req.user.full_name,
       note: note.trim(),
     });
+    if (!created) return res.status(404).json(NOT_FOUND);
     res.status(201).json(created);
   } catch (err) {
     console.error(err);

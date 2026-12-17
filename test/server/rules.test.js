@@ -34,7 +34,7 @@ afterAll(async () => {
 });
 
 async function createDraftRule(agent, sqlQuery = 'SELECT id, name FROM programs') {
-  const res = await agent.post('/api/rules').send({ programId: program.id, name: 'Test rule', sqlQuery });
+  const res = await agent.post('/api/rules').send({ programId: program.public_id, name: 'Test rule', sqlQuery });
   expect(res.status).toBe(201);
   return res.body;
 }
@@ -51,7 +51,7 @@ describe('rule lifecycle', () => {
   it('attributes a new rule to the logged-in user, not to the request body', async () => {
     const res = await analystAgent
       .post('/api/rules')
-      .send({ programId: program.id, name: 'Spoof', sqlQuery: 'SELECT 1', createdBy: 'Someone Else' });
+      .send({ programId: program.public_id, name: 'Spoof', sqlQuery: 'SELECT 1', createdBy: 'Someone Else' });
     expect(res.status).toBe(201);
     expect(res.body.created_by).toBe(analyst.full_name);
     expect(res.body.status).toBe('draft');
@@ -69,7 +69,7 @@ describe('rule lifecycle', () => {
     const res = await analystAgent.post(`/api/rules/${rule.id}/review`).send({ action: 'approved' });
     expect(res.status).toBe(403);
 
-    const { rows } = await pool.query('SELECT status FROM rules WHERE id = $1', [rule.id]);
+    const { rows } = await pool.query('SELECT status FROM rules WHERE public_id = $1', [rule.id]);
     expect(rows[0].status).toBe('in_review');
   });
 
@@ -83,7 +83,11 @@ describe('rule lifecycle', () => {
     expect(res.body.rule.version).toBe(2);
     expect(res.body.review.reviewer).toBe(owner.full_name);
 
-    const { rows } = await pool.query('SELECT version, sql_query, finalized_by FROM rule_versions WHERE rule_id = $1', [rule.id]);
+    const { rows } = await pool.query(
+      `SELECT v.version, v.sql_query, v.finalized_by FROM rule_versions v
+         JOIN rules r ON r.id = v.rule_id WHERE r.public_id = $1`,
+      [rule.id]
+    );
     expect(rows).toEqual([{ version: 2, sql_query: rule.sql_query, finalized_by: owner.full_name }]);
   });
 
@@ -263,8 +267,15 @@ describe('rule preview: sandbox blocks other attacks', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/permission denied for sequence rules_id_seq/);
 
+    // The API shows public ids only (D15), so compare the integer ids the
+    // sequence hands out.
     const next = await createDraftRule(analystAgent);
-    expect(next.id).toBe(rule.id + 1);
+    const { rows } = await pool.query(
+      'SELECT public_id, id FROM rules WHERE public_id = ANY($1::uuid[])',
+      [[rule.id, next.id]]
+    );
+    const internalId = Object.fromEntries(rows.map((r) => [r.public_id, r.id]));
+    expect(internalId[next.id]).toBe(internalId[rule.id] + 1);
   });
 
   it.each([

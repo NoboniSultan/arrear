@@ -20,11 +20,10 @@ describe('POST /api/auth/login', () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
-      id: user.id,
       email: user.email,
       full_name: user.full_name,
       role: 'owner',
-      organization: { id: user.organization.id, name: user.organization.name, slug: user.organization.slug },
+      organization: { name: user.organization.name, slug: user.organization.slug },
     });
     expect(res.body).not.toHaveProperty('password_hash');
     expect(res.headers['set-cookie'].join(';')).toMatch(/arrear\.sid=.*HttpOnly/);
