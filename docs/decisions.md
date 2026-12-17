@@ -308,7 +308,10 @@ analyst SQL.
 - **Another organization's id answers exactly like a missing one:** the same status and the
   same body (404 for ids in the URL, 400 `Program not found` for `programId` in a body). A
   malformed id (`abc`, `0`, `01`, past int4) answers the same 404 instead of reaching Postgres.
-- **List filters are validated** (400 for a bad value), and `pageSize` is capped at 100.
+- **List filters are validated** (400 for a bad value). Numbers must be numbers in range, and
+  `pageSize` is capped at 100. `status`, `sort` and `order` must be one of their known values.
+  `program` and `assignee` are free text, matched exactly. Every filter must be a single value
+  (an array or object from the query string is a 400).
 
 **Why.**
 - *Scope object.* A plain number is easy to pass by mistake (a rule id, a user id,
@@ -325,9 +328,20 @@ any table) for every route that takes an id. A meta-test lists the routes Expres
 and fails if one has no case, so a new route can't skip this. Every model function is checked
 to refuse a missing Scope.
 
-**Not covered.** Analyst SQL in rule preview: the D13 interim rule still applies.
-`users`, `organization_memberships` and `login_attempts` are read only by auth code, by user id
-or email.
+**Not covered.**
+- Analyst SQL in rule preview: the D13 interim rule still applies.
+- `users`, `organization_memberships` and `login_attempts` are read only by auth code, by user
+  id or email.
+- **Ids are global (accepted for now).** Every table takes its ids from one sequence shared by
+  all organizations, and the API returns them. So the gaps in an organization's own ids show
+  roughly how many rows other organizations created in between (never what is in them), and an
+  id that is missing from an organization's own range almost certainly exists elsewhere, which
+  weakens the 404-not-403 reasoning above. The fix is non-sequential public ids (a new
+  migration), worth doing before a second real organization is onboarded.
+- The item page's previous/next arrows step to id − 1 and id + 1 and compare the id with
+  `totalCount` (client, `ItemDetailPage.jsx`). That only works while one organization's ids are
+  1..N. With a second organization the arrows would skip or land on 404s. The server should
+  return the neighbouring ids.
 
 **Implemented 2026-12-16 (`feature/org-scoped-reads`).**
 

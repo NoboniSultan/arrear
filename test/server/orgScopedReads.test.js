@@ -25,6 +25,7 @@ const {
   createOrganization,
   loginAs,
 } = require('../helpers/server.cjs');
+const { assertTestDatabaseName } = require('../helpers/testDb.cjs');
 const { endDefaultSandbox } = require('../../server/services/sqlSandbox.js');
 const { scopeFor, scopeOf, organizationIdOf } = require('../../server/models/scope.js');
 const { MAX_PAGE_SIZE } = require('../../server/controllers/flaggedItemsController.js');
@@ -145,19 +146,27 @@ let analystB;
 let agentA;
 let ownerAgentA;
 
-beforeEach(async () => {
+// Users, organizations and sessions are made once (hashing passwords is
+// slow); only the data tables are emptied and reseeded before each test.
+beforeAll(async () => {
   await resetDb();
   orgA = await createOrganization({ slug: 'org-a' });
   orgB = await createOrganization({ slug: 'org-b' });
-  // B first, so B's ids are lower and B's items older: an unscoped query
-  // that picks "the first" or "the oldest" row picks B's.
-  b = await seedOrg(orgB, 'ORG-B', { value: 7777.77, recovered: 77777.7, priorRecovered: 7777, ageDays: 20, deadlineDays: 3 });
-  a = await seedOrg(orgA, 'ORG-A', { value: 100, recovered: 1000, priorRecovered: 500, ageDays: 10, deadlineDays: 30 });
   analystA = await createUser({ role: 'analyst', organization: orgA });
   ownerA = await createUser({ role: 'owner', organization: orgA });
   analystB = await createUser({ role: 'analyst', organization: orgB });
   agentA = await loginAs(analystA);
   ownerAgentA = await loginAs(ownerA);
+}, 120_000);
+
+beforeEach(async () => {
+  const { rows } = await pool.query('SELECT current_database() AS name');
+  assertTestDatabaseName(rows[0].name);
+  await pool.query(`TRUNCATE ${DATA_TABLES.join(', ')} RESTART IDENTITY CASCADE`);
+  // B first, so B's ids are lower and B's items older: an unscoped query
+  // that picks "the first" or "the oldest" row picks B's.
+  b = await seedOrg(orgB, 'ORG-B', { value: 7777.77, recovered: 77777.7, priorRecovered: 7777, ageDays: 20, deadlineDays: 3 });
+  a = await seedOrg(orgA, 'ORG-A', { value: 100, recovered: 1000, priorRecovered: 500, ageDays: 10, deadlineDays: 30 });
 });
 
 afterAll(async () => {
@@ -234,7 +243,14 @@ describe('lists and summaries show only the session organization', () => {
     const [program] = res.body;
     expect(program.id).toBe(a.program.id);
     expect(program.recoveredThisQuarter).toBe(1000);
-    expect(program.flagsThisQuarter).toBe(2);
+    // A's items are 9-10 days old, so early in a quarter they belong to the
+    // previous one: count what the database says is this quarter's.
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS n FROM flagged_items
+        WHERE organization_id = $1 AND created_at >= date_trunc('quarter', now())`,
+      [orgA.id]
+    );
+    expect(program.flagsThisQuarter).toBe(rows[0].n);
     expect(program.changelog.map((c) => c.description)).toEqual(['ORG-A change']);
     expectNoLeak(res.body);
   });
@@ -269,6 +285,10 @@ describe('lists and summaries show only the session organization', () => {
     const filtered = await agentA.get('/api/rules').query({ program_id: String(b.program.id) });
     expect(filtered.status).toBe(200);
     expect(filtered.body).toEqual([]);
+
+    const byStatus = await agentA.get('/api/rules').query({ status: 'in_review' });
+    expect(byStatus.status).toBe(200);
+    expect(byStatus.body.map((r) => r.id)).toEqual([a.rule.id]);
   });
 
   it('GET /api/rules/:id shows only the organization\'s versions and reviews', async () => {
@@ -433,14 +453,43 @@ describe('ids and filters are validated before any query', () => {
     [{ days: 'abc' }, /days/],
     [{ days: '-1' }, /days/],
     [{ deadlineDays: '1.5' }, /deadlineDays/],
-    [{ minValue: '-1' }, /minValue/],
     [{ minValue: 'abc' }, /minValue/],
+    [{ minValue: ' ' }, /minValue/],
+    [{ minValue: '1e400' }, /minValue/],
     [{ 'program[]': 'x' }, /program/],
     [{ 'status[a]': 'x' }, /status/],
+    [{ status: 'new,bogus' }, /status/],
+    [{ sort: 'bogus' }, /sort/],
+    [{ sort: 'constructor' }, /sort/],
+    [{ sort: '__proto__' }, /sort/],
+    [{ sort: 'toString' }, /sort/],
+    [{ order: 'sideways' }, /order/],
   ])('GET /api/flagged-items refuses %j with a 400', async (query, message) => {
     const res = await agentA.get('/api/flagged-items').query(query);
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(message);
+  });
+
+  // Every form a browser's <input type="number"> can report still filters.
+  it.each([
+    ['100', 2], ['1e2', 2], ['.5', 2], ['-5', 2], ['100.001', 1], ['1000.5', 0],
+  ])('minValue=%s keeps the items worth at least that much', async (minValue, expected) => {
+    // A's items are worth 100 and 1000.
+    const res = await agentA.get('/api/flagged-items').query({ minValue });
+    expect(res.status).toBe(200);
+    expect(res.body.total).toBe(expected);
+  });
+
+  it('accepts every sort key and either order, in any case', async () => {
+    for (const sort of ['estimated_dollar_value', 'created_at', 'patient_ref']) {
+      for (const order of ['asc', 'DESC']) {
+        const res = await agentA.get('/api/flagged-items').query({ sort, order });
+        expect(res.status, `${sort} ${order}`).toBe(200);
+        expect(res.body.total).toBe(2);
+      }
+    }
+    const asc = await agentA.get('/api/flagged-items').query({ sort: 'estimated_dollar_value', order: 'asc' });
+    expect(asc.body.items.map((i) => Number(i.estimated_dollar_value))).toEqual([100, 1000]);
   });
 
   it('accepts the largest page size and well-formed filters', async () => {
@@ -464,6 +513,7 @@ describe('ids and filters are validated before any query', () => {
     [{ program_id: 'abc' }, /program_id/],
     [{ program_id: '0' }, /program_id/],
     [{ 'status[]': 'draft' }, /status/],
+    [{ status: 'bogus' }, /status/],
   ])('GET /api/rules refuses %j with a 400', async (query, message) => {
     const res = await agentA.get('/api/rules').query(query);
     expect(res.status).toBe(400);

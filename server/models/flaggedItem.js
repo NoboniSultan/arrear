@@ -1,11 +1,14 @@
 const pool = require('../config/db');
 const { organizationIdOf } = require('./scope');
 
-const SORTABLE_COLUMNS = {
+// A null-prototype map, so a lookup like SORTABLE_COLUMNS.constructor finds
+// nothing instead of an inherited property.
+const SORTABLE_COLUMNS = Object.assign(Object.create(null), {
   estimated_dollar_value: 'fi.estimated_dollar_value',
   created_at: 'fi.created_at',
   patient_ref: 'fi.patient_ref',
-};
+});
+const SORT_KEYS = Object.keys(SORTABLE_COLUMNS);
 
 // Every query here is scoped to one organization (D14): the first argument is
 // a Scope, and its organization is in every WHERE clause. The program join also
@@ -54,15 +57,17 @@ async function getAll(scope, {
       conditions.push(`fi.assignee = $${values.length}`);
     }
   }
-  if (minValue) {
+  // `!== undefined`, not truthiness: minValue=0 still excludes items with no
+  // estimate, as it always has.
+  if (minValue !== undefined) {
     values.push(minValue);
     conditions.push(`fi.estimated_dollar_value >= $${values.length}`);
   }
-  if (days) {
+  if (days !== undefined) {
     values.push(days);
     conditions.push(`fi.created_at >= now() - make_interval(days => $${values.length})`);
   }
-  if (deadlineDays) {
+  if (deadlineDays !== undefined) {
     values.push(deadlineDays);
     conditions.push(`fi.submit_by_date <= now() + make_interval(days => $${values.length})`);
   }
@@ -272,4 +277,4 @@ async function updateStatus(scope, id, status) {
   return rows[0] || null;
 }
 
-module.exports = { getAll, getOldestUnworked, getById, updateStatus, getGlobalAuditLog };
+module.exports = { getAll, getOldestUnworked, getById, updateStatus, getGlobalAuditLog, SORT_KEYS };

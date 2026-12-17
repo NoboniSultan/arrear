@@ -2,7 +2,7 @@ const FlaggedItem = require('../models/flaggedItem');
 const ReviewLog = require('../models/reviewLog');
 const InternalNote = require('../models/internalNote');
 const { scopeOf } = require('../models/scope');
-const { parseId, optionalString, optionalInteger, optionalAmount } = require('./params');
+const { parseId, optionalString, optionalInteger, optionalNumber, optionalChoice, optionalChoiceList } = require('./params');
 
 const VALID_STATUSES = ['new', 'reviewed', 'submitted', 'rejected'];
 const NOT_FOUND = { error: 'Flagged item not found' };
@@ -12,15 +12,18 @@ const MAX_PAGE_SIZE = 100;
 const MAX_PAGE = 100000;
 const MAX_DAYS = 36500;
 
-// Validates the list filters. Returns { filters } or { error }.
+// Validates the list filters. Returns { filters } or { error }. program and
+// assignee are free text (matched exactly); everything else has a known set
+// of values or a numeric range.
 function parseListQuery(query) {
+  const order = typeof query.order === 'string' ? query.order.toLowerCase() : query.order;
   const parsed = {
     program: optionalString(query.program, 'program'),
-    status: optionalString(query.status, 'status'),
+    status: optionalChoiceList(query.status, 'status', VALID_STATUSES),
     assignee: optionalString(query.assignee, 'assignee'),
-    sort: optionalString(query.sort, 'sort'),
-    order: optionalString(query.order, 'order'),
-    minValue: optionalAmount(query.minValue, 'minValue'),
+    sort: optionalChoice(query.sort, 'sort', FlaggedItem.SORT_KEYS),
+    order: optionalChoice(order, 'order', ['asc', 'desc']),
+    minValue: optionalNumber(query.minValue, 'minValue'),
     days: optionalInteger(query.days, 'days', { min: 0, max: MAX_DAYS }),
     deadlineDays: optionalInteger(query.deadlineDays, 'deadlineDays', { min: 0, max: MAX_DAYS }),
     page: optionalInteger(query.page, 'page', { min: 1, max: MAX_PAGE }),

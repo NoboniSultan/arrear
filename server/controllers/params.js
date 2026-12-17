@@ -32,12 +32,33 @@ function optionalInteger(raw, name, { min, max }) {
   return { value: n };
 }
 
-function optionalAmount(raw, name) {
+// Any finite number, in any form a browser's <input type="number"> can report
+// ("1000", ".5", "1e3", "-5"). Postgres used to parse these itself; they
+// still work, and anything that isn't a number is a 400 instead of a 500.
+function optionalNumber(raw, name) {
   if (isMissing(raw)) return { value: undefined };
-  if (typeof raw !== 'string' || !/^[0-9]{1,10}(\.[0-9]{1,2})?$/.test(raw)) {
-    return { error: `${name} must be a non-negative amount` };
-  }
-  return { value: Number(raw) };
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return { error: `${name} must be a number` };
+  return { value: n };
 }
 
-module.exports = { parseId, optionalString, optionalInteger, optionalAmount };
+// One of a fixed set of values (case-sensitive unless the caller lowercases).
+function optionalChoice(raw, name, choices) {
+  const parsed = optionalString(raw, name);
+  if (parsed.error || parsed.value === undefined) return parsed;
+  if (!choices.includes(parsed.value)) return { error: `${name} must be one of: ${choices.join(', ')}` };
+  return parsed;
+}
+
+// A comma-separated list where every item is one of `choices`.
+function optionalChoiceList(raw, name, choices) {
+  const parsed = optionalString(raw, name);
+  if (parsed.error || parsed.value === undefined) return parsed;
+  const items = parsed.value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (items.some((item) => !choices.includes(item))) {
+    return { error: `${name} must be a comma-separated list of: ${choices.join(', ')}` };
+  }
+  return items.length ? { value: items.join(',') } : { value: undefined };
+}
+
+module.exports = { parseId, optionalString, optionalInteger, optionalNumber, optionalChoice, optionalChoiceList };

@@ -292,8 +292,8 @@ preview should not wait for Week 9.
 - **No tests, no linter, no CI.** This is the biggest process gap. The roadmap requires
   tests for rules, ingestion and SQL validation.
 - **No migration tool.** `CREATE TABLE IF NOT EXISTS` can't alter existing tables.
-- `pageSize` is unbounded on `GET /api/flagged-items`.
-- Item detail runs a window function over the whole `flagged_items` table on every view, just to compute "position N of M" (`flaggedItem.js:148`).
+- `pageSize` is unbounded on `GET /api/flagged-items`. *(Done 2026-12-16, D14: capped at 100; a larger value is a 400.)*
+- Item detail runs a window function over all of the organization's `flagged_items` on every view, just to compute "position N of M" (`flaggedItem.js`, the position query in `getById`). *(Since 2026-12-16, D14, it counts only the session organization's items.)* Its previous/next arrows assume ids 1..N (see D14, "Not covered").
 - The Ollama `fetch` has no timeout, and the 502 response returns `err.message` to the client (`reportController.js:39`). LLM output isn't stored, so there's no record of what text a reviewer saw.
 - UI language "Approve & submit" plus a `submitted` status implies claim submission. 2.0 forbids submission, so rename the status (e.g. `approved_for_submission`) to keep the meaning honest.
 - Repo weight: `Healthcare revenue recovery tool.zip` (2.6 MB) duplicates `export/*.png`. `Arrear Wireframes.html` is 534 KB. Consider removing the zip. *(Done 2026-12-07, D12: zip removed and `*.zip` ignored. It remains in git history and the `v1.0-prototype` tag.)*

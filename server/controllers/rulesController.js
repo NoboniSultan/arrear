@@ -5,10 +5,11 @@ const { previewRule: runPreview } = require('../services/rulePreviewService');
 const { isReadOnlyQuery } = require('../services/sqlValidationService');
 const { SandboxError } = require('../services/sqlSandbox');
 const { scopeOf } = require('../models/scope');
-const { parseId, optionalString } = require('./params');
+const { parseId, optionalChoice } = require('./params');
 
 const EDITABLE_STATUSES = ['draft', 'in_review'];
 const REVIEW_ACTIONS = ['approved', 'requested_changes', 'rejected'];
+const RULE_STATUSES = ['draft', 'in_review', 'active', 'archived'];
 const NOT_FOUND = { error: 'Rule not found' };
 
 // Every lookup below is scoped to the session's organization (D14). A rule in
@@ -26,7 +27,7 @@ async function listRules(req, res) {
       programId = parseId(req.query.program_id);
       if (!programId) return res.status(400).json({ error: 'program_id must be a positive integer' });
     }
-    const status = optionalString(req.query.status, 'status');
+    const status = optionalChoice(req.query.status, 'status', RULE_STATUSES);
     if (status.error) return res.status(400).json({ error: status.error });
 
     const rules = await Rule.getAll(scopeOf(req), { programId, status: status.value });
