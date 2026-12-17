@@ -146,7 +146,8 @@ from `db/schema.sql` (`CREATE TABLE IF NOT EXISTS`, no migrations).
 *(2026-12-15, migration 004: `programs`, `rules`, `rule_versions`, `flagged_items`,
 `criteria_checklist`, `internal_notes`, `rule_set_changes` and `audit_events` carry
 `organization_id NOT NULL`, with composite foreign keys so a child can't belong to a different
-organization than its parent. See D13.)*
+organization than its parent. See D13. Since 2026-12-16 every model query is scoped by it; see
+D14.)*
 
 **Missing compared with the spec (§8):** `data_sources`, `datasets`, `import_jobs`, `patients`, `encounters`, `conditions`,
 `observations`, `procedures`, `medications`, `claims`, and evidence links to source records.
@@ -263,7 +264,7 @@ preview should not wait for Week 9.
 | A2 | **No self-approval check.** An owner can author and approve their own rule. The README promises "a second reviewer". | `rulesController.js:119` | Medium |
 | A3 | **Programs can be created, activated and reconfigured by any analyst.** No audit trail. | `routes/programs.js` | Medium |
 | A4 | **Item review accepts any `action` string and any status transition.** For example `submitted → new`, or `new → submitted` directly (the bulk approve does exactly this, `FlaggedItemsPage.jsx:144`). `requires_second_review` is stored but never enforced. | `flaggedItemsController.js:34` | Medium |
-| A5 | No org scoping anywhere. This is expected for 1.0, but every query must change when `organization_id` lands. *(Part 1 done 2026-12-15, migration 004 / D13: `organization_id` on the data tables, composite foreign keys, every insert stamped from the session, and a rule may only be created in the caller's program. Reads are still unscoped; next PR.)* | all models | n/a (2.0 work) |
+| A5 | No org scoping anywhere. This is expected for 1.0, but every query must change when `organization_id` lands. *(Part 1 done 2026-12-15, migration 004 / D13: `organization_id` on the data tables, composite foreign keys, every insert stamped from the session, and a rule may only be created in the caller's program. Part 2 done 2026-12-16, D14: every model function takes a Scope and every read, aggregate and update by id is filtered by the session organization; another organization's id is a 404.)* | all models | n/a (2.0 work) |
 
 ### 6.3 Session / CSRF
 

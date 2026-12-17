@@ -19,6 +19,7 @@ add a new entry that supersedes the old one. Don't edit history.
 | D11 | `recovery_summary` becomes a view derived from findings | 2026-12-04 |
 | D12 | Delete the duplicate screenshots zip | 2026-12-04 |
 | D13 | Organization data: composite keys and a transitional trigger; the sandbox refuses mixed-organization data until reads are scoped | 2026-12-15 |
+| D14 | Every model function takes a Scope; another organization's id is a 404 | 2026-12-16 |
 
 ---
 
@@ -158,7 +159,7 @@ middleware arrays. The README already promises a second reviewer, and now the co
   model keeps out.
 - **Sandbox.** The sandbox guard now refuses any readable table outside an allowlist, instead
   of checking three named auth tables.
-- **Next:** `organization_id` on the data tables and org-scoped queries (part 2: D13).
+- **Next:** `organization_id` on the data tables (part 2: D13) and org-scoped queries (part 3: D14).
 
 ## D9: Fix preview and CSRF holes now
 
@@ -283,7 +284,50 @@ table left empty. The real fix arrives with scoped sandbox SQL.
 no data yet. `organization_id` is the only record of which rows belong to whom, so dropping it
 would merge their data with `demo`'s.
 
-**Implemented 2026-12-15 (`feature/org-data-schema`).** Reads are not scoped yet. That is the
-next PR (`feature/org-scoped-reads`): every model read, aggregate and audit query takes the
-caller's organization, and other organizations' ids answer 404.
+**Implemented 2026-12-15 (`feature/org-data-schema`).** Reads were scoped in the next PR (D14).
+The interim sandbox rule above still stands: scoping the app's own queries does nothing for
+analyst SQL.
+
+## D14: Every model function takes a Scope; another organization's id is a 404
+
+**Decision.**
+- **A Scope, not a number.** Every exported function in `server/models/` (except `user` and
+  `membership`, which run before there is a session organization) takes a Scope as its first
+  argument. `scopeOf(req)` makes one from `req.membership.organizationId`. `scopeFor(id)` is for
+  code with no request (tests, and later the rule runner and ingestion). Models get the id with
+  `organizationIdOf(scope)`, which throws for anything that isn't a Scope made by
+  `server/models/scope.js`, including a look-alike `{ organizationId: 2 }`.
+- **Every query names the organization.** Reads, aggregates, the "item 3 of 40" position, the
+  audit feed (all three parts) and every update by id carry `organization_id = $n`. The child
+  queries behind a flagged item or a rule name it too, even though the parent was already
+  checked, so no query is safe only because another one ran first.
+- **Tables without the column go through their parent.** `recovery_summary`, `review_log` and
+  `rule_reviews` have no `organization_id` yet (D13). Reads join to the program, flagged item or
+  rule and filter on its organization. Inserts are `INSERT … SELECT FROM parent WHERE id = $1 AND
+  organization_id = $2`, which inserts nothing for another organization's parent.
+- **Another organization's id answers exactly like a missing one:** the same status and the
+  same body (404 for ids in the URL, 400 `Program not found` for `programId` in a body). A
+  malformed id (`abc`, `0`, `01`, past int4) answers the same 404 instead of reaching Postgres.
+- **List filters are validated** (400 for a bad value), and `pageSize` is capped at 100.
+
+**Why.**
+- *Scope object.* A plain number is easy to pass by mistake (a rule id, a user id,
+  `req.params.id`), and the query would quietly run against another organization. The Scope
+  makes that mistake throw. The cost is one small module and one extra argument everywhere.
+- *404, not 403.* A 403 would confirm that the id exists in some other organization.
+- *Scope the updates too, not only the lookup before them.* The controller's lookup already
+  answers 404, but a later route might skip it. With the filter in the UPDATE itself, a skipped
+  lookup means "nothing updated", never "another organization's row updated".
+
+**Tests.** `test/server/orgScopedReads.test.js` seeds two organizations with the same shape of
+data and checks exact values for every list and summary, plus an identical 404 (and no change to
+any table) for every route that takes an id. A meta-test lists the routes Express has registered
+and fails if one has no case, so a new route can't skip this. Every model function is checked
+to refuse a missing Scope.
+
+**Not covered.** Analyst SQL in rule preview: the D13 interim rule still applies.
+`users`, `organization_memberships` and `login_attempts` are read only by auth code, by user id
+or email.
+
+**Implemented 2026-12-16 (`feature/org-scoped-reads`).**
 

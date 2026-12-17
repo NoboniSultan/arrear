@@ -1,7 +1,7 @@
 // Every row the app inserts belongs to the session's organization (migration
 // 004, D13), and a rule can only be created in a program of that organization.
-// Reads are not scoped yet (feature/org-scoped-reads): these tests cover
-// writes, and the sandbox's refusal while another organization has data.
+// These tests cover writes, and the sandbox's refusal while another
+// organization has data. Scoped reads (D14) are in orgScopedReads.test.js.
 
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import { createRequire } from 'node:module';
@@ -125,12 +125,13 @@ describe('inserts take the organization from the session', () => {
     expect(res.body.organization_id).toBe(orgA.id);
   });
 
-  it('cannot attach a note to another organization\'s flagged item (the database refuses)', async () => {
-    // Reads are not scoped yet, so the item is found; the composite foreign
-    // key from migration 004 still refuses the cross-organization row.
+  it('cannot attach a note to another organization\'s flagged item', async () => {
+    // The scoped lookup answers 404 (D14). Behind it, the composite foreign
+    // key from migration 004 would refuse the row (orgScopedReads.test.js).
     const itemB = await flaggedItemIn(orgB);
     const res = await agentA.post(`/api/flagged-items/${itemB}/notes`).send({ note: 'Cross-org' });
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: 'Flagged item not found' });
     expect(await count('internal_notes')).toBe(0);
   });
 
@@ -164,21 +165,29 @@ describe('reviewing another organization\'s rule', () => {
   });
 });
 
-describe('model inserts require an organization', () => {
+describe('model inserts require a Scope', () => {
   // While "demo" is the only organization, the transitional trigger would
   // silently file a row without organization_id under demo. The models must
-  // refuse a missing or malformed id before it ever reaches the database.
-  const bad = [['missing', undefined], ['a string', String(1)], ['zero', 0], ['a fraction', 1.5], ['null', null]];
+  // refuse anything but a real Scope before it ever reaches the database.
+  let demo;
+  const badScopes = () => [
+    ['missing', undefined],
+    ['null', null],
+    ['a bare organization id', demo.id],
+    ['a look-alike object', { organizationId: demo.id }],
+  ];
 
-  it.each(bad)('refuses an organizationId that is %s, inserting nothing', async (_label, organizationId) => {
+  it('refuses every bad scope, inserting nothing', async () => {
     // Only "demo" exists, so the trigger WOULD fill it in: only the model check stops it.
     await resetDb();
-    await createOrganization({ slug: 'demo' });
-    const message = /organizationId must be a positive integer/;
-    await expect(Program.create({ organizationId, name: 'P', fullName: 'P' })).rejects.toThrow(message);
-    await expect(Rule.create({ organizationId, programId: 1, name: 'R', sqlQuery: 'SELECT 1' })).rejects.toThrow(message);
-    await expect(RuleVersion.create({ organizationId, ruleId: 1, version: 1, sqlQuery: 'SELECT 1' })).rejects.toThrow(message);
-    await expect(InternalNote.create({ organizationId, flaggedItemId: 1, author: 'x', note: 'n' })).rejects.toThrow(message);
+    demo = await createOrganization({ slug: 'demo' });
+    const message = /A Scope from scopeOf\(req\) or scopeFor\(organizationId\) is required/;
+    for (const [label, scope] of badScopes()) {
+      await expect(Program.create(scope, { name: 'P', fullName: 'P' }), label).rejects.toThrow(message);
+      await expect(Rule.create(scope, { programId: 1, name: 'R', sqlQuery: 'SELECT 1' }), label).rejects.toThrow(message);
+      await expect(RuleVersion.create(scope, { ruleId: 1, version: 1, sqlQuery: 'SELECT 1' }), label).rejects.toThrow(message);
+      await expect(InternalNote.create(scope, { flaggedItemId: 1, author: 'x', note: 'n' }), label).rejects.toThrow(message);
+    }
     for (const table of ['programs', 'rules', 'rule_versions', 'internal_notes']) {
       expect(await count(table), table).toBe(0);
     }
