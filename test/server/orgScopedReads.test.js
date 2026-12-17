@@ -480,6 +480,13 @@ describe('ids and filters are validated before any query', () => {
     expect(res.body.total).toBe(expected);
   });
 
+  it('minValue=0 still leaves out items with no estimate, as it always has', async () => {
+    await insert('flagged_items', { organization_id: orgA.id, program_id: a.program.id, patient_ref: 'ORG-A-PT-3' });
+    expect((await agentA.get('/api/flagged-items')).body.total).toBe(3);
+    expect((await agentA.get('/api/flagged-items').query({ minValue: '0' })).body.total).toBe(2);
+    expect((await agentA.get('/api/flagged-items').query({ minValue: '-5' })).body.total).toBe(2);
+  });
+
   it('accepts every sort key and either order, in any case', async () => {
     for (const sort of ['estimated_dollar_value', 'created_at', 'patient_ref']) {
       for (const order of ['asc', 'DESC']) {
