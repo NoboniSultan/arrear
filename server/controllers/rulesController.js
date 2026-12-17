@@ -4,21 +4,33 @@ const RuleReview = require('../models/ruleReview');
 const { previewRule: runPreview } = require('../services/rulePreviewService');
 const { isReadOnlyQuery } = require('../services/sqlValidationService');
 const { SandboxError } = require('../services/sqlSandbox');
-const { MAX_INT4 } = require('../models/organizationId');
+const { scopeOf } = require('../models/scope');
+const { parseId, optionalChoice } = require('./params');
 
 const EDITABLE_STATUSES = ['draft', 'in_review'];
 const REVIEW_ACTIONS = ['approved', 'requested_changes', 'rejected'];
+const RULE_STATUSES = ['draft', 'in_review', 'active', 'archived'];
+const NOT_FOUND = { error: 'Rule not found' };
 
-// programId arrives as a number or, from the rules page URL, a digit string.
-function parseId(value) {
-  const n = typeof value === 'string' && /^[1-9][0-9]{0,9}$/.test(value) ? Number(value) : value;
-  return Number.isInteger(n) && n >= 1 && n <= MAX_INT4 ? n : null;
+// Every lookup below is scoped to the session's organization (D14). A rule in
+// another organization, a missing rule and a malformed id all answer the same
+// 404, so the response never reveals whether an id exists elsewhere.
+async function findRule(req) {
+  const id = parseId(req.params.id);
+  return id ? Rule.getById(scopeOf(req), id) : null;
 }
 
 async function listRules(req, res) {
   try {
-    const { program_id: programId, status } = req.query;
-    const rules = await Rule.getAll({ programId, status });
+    let programId;
+    if (req.query.program_id !== undefined && req.query.program_id !== '') {
+      programId = parseId(req.query.program_id);
+      if (!programId) return res.status(400).json({ error: 'program_id must be a positive integer' });
+    }
+    const status = optionalChoice(req.query.status, 'status', RULE_STATUSES);
+    if (status.error) return res.status(400).json({ error: status.error });
+
+    const rules = await Rule.getAll(scopeOf(req), { programId, status: status.value });
     res.json(rules);
   } catch (err) {
     console.error(err);
@@ -28,12 +40,13 @@ async function listRules(req, res) {
 
 async function getRule(req, res) {
   try {
-    const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    const rule = await findRule(req);
+    if (!rule) return res.status(404).json(NOT_FOUND);
 
+    const scope = scopeOf(req);
     const [versions, reviews] = await Promise.all([
-      RuleVersion.getByRuleId(rule.id),
-      RuleReview.getByRuleId(rule.id),
+      RuleVersion.getByRuleId(scope, rule.id),
+      RuleReview.getByRuleId(scope, rule.id),
     ]);
 
     res.json({ ...rule, versions, reviews });
@@ -53,8 +66,7 @@ async function createRule(req, res) {
     if (!id) return res.status(400).json({ error: 'programId must be a positive integer' });
     // Organization and author come from the session, never the request body.
     // A program in another organization looks exactly like a missing one.
-    const rule = await Rule.create({
-      organizationId: req.membership.organizationId,
+    const rule = await Rule.create(scopeOf(req), {
       programId: id,
       name,
       description,
@@ -71,8 +83,8 @@ async function createRule(req, res) {
 
 async function updateRule(req, res) {
   try {
-    const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    const rule = await findRule(req);
+    if (!rule) return res.status(404).json(NOT_FOUND);
 
     if (!EDITABLE_STATUSES.includes(rule.status)) {
       return res.status(409).json({
@@ -81,7 +93,8 @@ async function updateRule(req, res) {
     }
 
     const { name, description, sqlQuery } = req.body;
-    const updated = await Rule.update(req.params.id, { name, description, sqlQuery });
+    const updated = await Rule.update(scopeOf(req), rule.id, { name, description, sqlQuery });
+    if (!updated) return res.status(404).json(NOT_FOUND);
     res.json(updated);
   } catch (err) {
     console.error(err);
@@ -98,7 +111,7 @@ async function previewRule(req, res) {
 
   let rule;
   try {
-    rule = await Rule.getById(req.params.id);
+    rule = await findRule(req);
   } catch (err) {
     console.error(err);
     slot.release();
@@ -106,7 +119,7 @@ async function previewRule(req, res) {
   }
   if (!rule) {
     slot.release();
-    return res.status(404).json({ error: 'Rule not found' });
+    return res.status(404).json(NOT_FOUND);
   }
 
   // From here the slot is held until the database work ends, even if the
@@ -131,8 +144,8 @@ async function previewRule(req, res) {
 
 async function submitForReview(req, res) {
   try {
-    const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
+    const rule = await findRule(req);
+    if (!rule) return res.status(404).json(NOT_FOUND);
     if (rule.status !== 'draft') {
       return res.status(409).json({ error: `Only draft rules can be submitted for review (current status: ${rule.status}).` });
     }
@@ -145,7 +158,8 @@ async function submitForReview(req, res) {
       return res.status(400).json({ error: `Cannot submit for review: ${validation.reason}` });
     }
 
-    const updated = await Rule.setStatus(req.params.id, 'in_review');
+    const updated = await Rule.setStatus(scopeOf(req), rule.id, 'in_review');
+    if (!updated) return res.status(404).json(NOT_FOUND);
     res.json(updated);
   } catch (err) {
     console.error(err);
@@ -174,15 +188,12 @@ async function reviewRule(req, res) {
       return res.status(400).json({ error: 'notes are required when requesting changes or rejecting' });
     }
 
-    const rule = await Rule.getById(req.params.id);
-    // Reads are not scoped by organization yet (next PR), but a review is
-    // several writes without a transaction: the composite foreign key on
-    // rule_versions would refuse another organization's rule only after the
-    // review row was written. So check before writing anything, and answer like
-    // a missing rule.
-    if (!rule || rule.organization_id !== req.membership.organizationId) {
-      return res.status(404).json({ error: 'Rule not found' });
-    }
+    // Scoped, so another organization's rule is a 404 here, before anything
+    // is written. (A review is several writes without a transaction; making
+    // it one is a separate fix.)
+    const scope = scopeOf(req);
+    const rule = await findRule(req);
+    if (!rule) return res.status(404).json(NOT_FOUND);
     if (rule.status !== 'in_review') {
       return res.status(409).json({ error: `Only rules that are in_review can be reviewed (current status: ${rule.status}).` });
     }
@@ -194,22 +205,22 @@ async function reviewRule(req, res) {
       }
     }
 
-    const review = await RuleReview.create({ ruleId: rule.id, reviewer, action, notes });
+    const review = await RuleReview.create(scope, { ruleId: rule.id, reviewer, action, notes });
+    if (!review) return res.status(404).json(NOT_FOUND);
 
     let updatedRule;
     if (action === 'approved') {
       const nextVersion = rule.version + 1;
-      await RuleVersion.create({
-        organizationId: req.membership.organizationId,
+      await RuleVersion.create(scope, {
         ruleId: rule.id,
         version: nextVersion,
         sqlQuery: rule.sql_query,
         changeNotes: notes || 'Approved with no additional notes.',
         finalizedBy: reviewer,
       });
-      updatedRule = await Rule.activateVersion(rule.id, nextVersion);
+      updatedRule = await Rule.activateVersion(scope, rule.id, nextVersion);
     } else {
-      updatedRule = await Rule.setStatus(rule.id, 'draft');
+      updatedRule = await Rule.setStatus(scope, rule.id, 'draft');
     }
 
     res.status(201).json({ review, rule: updatedRule });
@@ -221,9 +232,10 @@ async function reviewRule(req, res) {
 
 async function archiveRule(req, res) {
   try {
-    const rule = await Rule.getById(req.params.id);
-    if (!rule) return res.status(404).json({ error: 'Rule not found' });
-    const updated = await Rule.setStatus(req.params.id, 'archived');
+    const rule = await findRule(req);
+    if (!rule) return res.status(404).json(NOT_FOUND);
+    const updated = await Rule.setStatus(scopeOf(req), rule.id, 'archived');
+    if (!updated) return res.status(404).json(NOT_FOUND);
     res.json(updated);
   } catch (err) {
     console.error(err);

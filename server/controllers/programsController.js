@@ -1,8 +1,10 @@
 const Program = require('../models/program');
+const { scopeOf } = require('../models/scope');
+const { parseId } = require('./params');
 
 async function list(req, res) {
   try {
-    const programs = await Program.getAll();
+    const programs = await Program.getAll(scopeOf(req));
     res.json(programs);
   } catch (err) {
     console.error(err);
@@ -17,9 +19,7 @@ async function create(req, res) {
       return res.status(400).json({ error: 'name and fullName are required' });
     }
     // The new program belongs to the caller's organization (from the session).
-    const program = await Program.create({
-      organizationId: req.membership.organizationId, name, fullName, description, rulesVersion,
-    });
+    const program = await Program.create(scopeOf(req), { name, fullName, description, rulesVersion });
     res.status(201).json(program);
   } catch (err) {
     console.error(err);
@@ -29,12 +29,16 @@ async function create(req, res) {
 
 // Backs the Programs page's status toggle ("Activate"/pause), the three
 // detection-setting switches, and the min value / lookback / schedule inputs.
+// Another organization's program answers exactly like a missing one.
 async function updateSettings(req, res) {
   try {
-    const program = await Program.getById(req.params.id);
+    const scope = scopeOf(req);
+    const id = parseId(req.params.id);
+    const program = id && (await Program.getById(scope, id));
     if (!program) return res.status(404).json({ error: 'Program not found' });
 
-    const updated = await Program.updateSettings(req.params.id, req.body);
+    const updated = await Program.updateSettings(scope, id, req.body);
+    if (!updated) return res.status(404).json({ error: 'Program not found' });
     res.json(updated);
   } catch (err) {
     console.error(err);
@@ -46,7 +50,7 @@ async function updateSettings(req, res) {
 // /api/programs, since it reports across programs for the Overview page).
 async function overview(req, res) {
   try {
-    const data = await Program.getOverviewData();
+    const data = await Program.getOverviewData(scopeOf(req));
     res.json(data);
   } catch (err) {
     console.error(err);

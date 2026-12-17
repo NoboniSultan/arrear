@@ -1,17 +1,29 @@
 const pool = require('../config/db');
+const { organizationIdOf } = require('./scope');
 
-const SORTABLE_COLUMNS = {
+// A null-prototype map, so a lookup like SORTABLE_COLUMNS.constructor finds
+// nothing instead of an inherited property.
+const SORTABLE_COLUMNS = Object.assign(Object.create(null), {
   estimated_dollar_value: 'fi.estimated_dollar_value',
   created_at: 'fi.created_at',
   patient_ref: 'fi.patient_ref',
-};
+});
+const SORT_KEYS = Object.keys(SORTABLE_COLUMNS);
+
+// Every query here is scoped to one organization (D14): the first argument is
+// a Scope, and its organization is in every WHERE clause. The program join also
+// matches on organization. The composite foreign key from migration 004
+// already guarantees an item and its program share an organization; matching
+// it here as well costs nothing.
 
 // EPIC CLARITY INTEGRATION POINT: getAll/getById currently read rows that
 // db/seed.js inserted with synthetic data. Once Clarity access exists, the
 // write path that populates flagged_items will move to a scheduled sync
 // job — this model's read queries should be able to stay the same.
 
-async function getAll({
+// Filters arrive already validated by the controller (numbers are numbers,
+// strings are strings, pageSize is capped).
+async function getAll(scope, {
   program,
   status,
   assignee,
@@ -23,8 +35,8 @@ async function getAll({
   page = 1,
   pageSize = 10,
 } = {}) {
-  const conditions = [];
-  const values = [];
+  const values = [organizationIdOf(scope)];
+  const conditions = ['fi.organization_id = $1'];
 
   if (program) {
     values.push(program);
@@ -45,20 +57,22 @@ async function getAll({
       conditions.push(`fi.assignee = $${values.length}`);
     }
   }
-  if (minValue) {
+  // `!== undefined`, not truthiness: minValue=0 still excludes items with no
+  // estimate, as it always has.
+  if (minValue !== undefined) {
     values.push(minValue);
     conditions.push(`fi.estimated_dollar_value >= $${values.length}`);
   }
-  if (days) {
-    values.push(Number(days));
-    conditions.push(`fi.created_at >= now() - ($${values.length} || ' days')::interval`);
+  if (days !== undefined) {
+    values.push(days);
+    conditions.push(`fi.created_at >= now() - make_interval(days => $${values.length})`);
   }
-  if (deadlineDays) {
-    values.push(Number(deadlineDays));
-    conditions.push(`fi.submit_by_date <= now() + ($${values.length} || ' days')::interval`);
+  if (deadlineDays !== undefined) {
+    values.push(deadlineDays);
+    conditions.push(`fi.submit_by_date <= now() + make_interval(days => $${values.length})`);
   }
 
-  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const where = `WHERE ${conditions.join(' AND ')}`;
   const sortColumn = SORTABLE_COLUMNS[sort] || SORTABLE_COLUMNS.created_at;
   const sortOrder = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
 
@@ -68,24 +82,24 @@ async function getAll({
            count(*) FILTER (WHERE fi.status IN ('new', 'reviewed'))::int AS open_count,
            coalesce(sum(fi.estimated_dollar_value) FILTER (WHERE fi.status IN ('new', 'reviewed')), 0) AS open_value
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id
+    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
     ${where}
     `,
     values
   );
 
-  const pageNum = Math.max(1, Number(page) || 1);
-  const size = Math.max(1, Number(pageSize) || 10);
-  const offset = (pageNum - 1) * size;
+  const offset = (page - 1) * pageSize;
+  values.push(pageSize, offset);
 
+  // fi.id breaks ties, so paging is stable when sort values repeat.
   const { rows } = await pool.query(
     `
     SELECT fi.*, p.name AS program_name, p.full_name AS program_full_name
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id
+    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
     ${where}
-    ORDER BY ${sortColumn} ${sortOrder}
-    LIMIT ${size} OFFSET ${offset}
+    ORDER BY ${sortColumn} ${sortOrder}, fi.id ${sortOrder}
+    LIMIT $${values.length - 1} OFFSET $${values.length}
     `,
     values
   );
@@ -95,65 +109,79 @@ async function getAll({
     total: countResult.rows[0].total,
     openCount: countResult.rows[0].open_count,
     openValue: Number(countResult.rows[0].open_value),
-    page: pageNum,
-    pageSize: size,
+    page,
+    pageSize,
   };
 }
 
-async function getOldestUnworked(limit = 5) {
+async function getOldestUnworked(scope, limit = 5) {
   const { rows } = await pool.query(
     `
     SELECT fi.*, p.name AS program_name, p.full_name AS program_full_name
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id
-    WHERE fi.status IN ('new', 'reviewed')
-    ORDER BY fi.created_at ASC
-    LIMIT $1
+    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+    WHERE fi.organization_id = $1 AND fi.status IN ('new', 'reviewed')
+    ORDER BY fi.created_at ASC, fi.id ASC
+    LIMIT $2
     `,
-    [limit]
+    [organizationIdOf(scope), limit]
   );
   return rows;
 }
 
-async function getById(id) {
+// null when the item doesn't exist or belongs to another organization: the
+// caller can't tell the two apart, and answers 404 for both.
+async function getById(scope, id) {
+  const organizationId = organizationIdOf(scope);
   const { rows } = await pool.query(
     `
     SELECT fi.*, p.name AS program_name, p.full_name AS program_full_name
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id
-    WHERE fi.id = $1
+    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+    WHERE fi.id = $1 AND fi.organization_id = $2
     `,
-    [id]
+    [id, organizationId]
   );
   const item = rows[0];
   if (!item) return null;
 
+  // The item is the caller's, so its children are too (composite foreign
+  // keys). Each child query still names the organization, so none of them is
+  // safe only because of the check above. review_log has no organization_id
+  // column yet (D13), so it is scoped through its flagged item.
   const [checklistResult, auditEventsResult, reviewLogResult, notesResult, positionResult] = await Promise.all([
     pool.query(
-      'SELECT * FROM criteria_checklist WHERE flagged_item_id = $1 ORDER BY sort_order ASC',
-      [id]
+      'SELECT * FROM criteria_checklist WHERE flagged_item_id = $1 AND organization_id = $2 ORDER BY sort_order ASC, id ASC',
+      [id, organizationId]
     ),
     pool.query(
-      'SELECT * FROM audit_events WHERE flagged_item_id = $1 ORDER BY occurred_at ASC',
-      [id]
-    ),
-    pool.query(
-      'SELECT * FROM review_log WHERE flagged_item_id = $1 ORDER BY timestamp ASC',
-      [id]
-    ),
-    pool.query(
-      'SELECT * FROM internal_notes WHERE flagged_item_id = $1 ORDER BY created_at ASC',
-      [id]
+      'SELECT * FROM audit_events WHERE flagged_item_id = $1 AND organization_id = $2 ORDER BY occurred_at ASC, id ASC',
+      [id, organizationId]
     ),
     pool.query(
       `
+      SELECT rl.* FROM review_log rl
+      JOIN flagged_items fi ON fi.id = rl.flagged_item_id
+      WHERE rl.flagged_item_id = $1 AND fi.organization_id = $2
+      ORDER BY rl.timestamp ASC, rl.id ASC
+      `,
+      [id, organizationId]
+    ),
+    pool.query(
+      'SELECT * FROM internal_notes WHERE flagged_item_id = $1 AND organization_id = $2 ORDER BY created_at ASC, id ASC',
+      [id, organizationId]
+    ),
+    // "Item 3 of 40" counts this organization's items only.
+    pool.query(
+      `
       SELECT position, total FROM (
-        SELECT id, row_number() OVER (ORDER BY created_at ASC) AS position, count(*) OVER () AS total
+        SELECT id, row_number() OVER (ORDER BY created_at ASC, id ASC) AS position, count(*) OVER () AS total
         FROM flagged_items
+        WHERE organization_id = $2
       ) ranked
       WHERE ranked.id = $1
       `,
-      [id]
+      [id, organizationId]
     ),
   ]);
 
@@ -198,9 +226,11 @@ async function getById(id) {
   };
 }
 
-// Global feed across all items, backing the "Audit log" nav page. Merges the
-// same three sources used per-item in getById, but org-wide.
-async function getGlobalAuditLog(limit = 100) {
+// Feed across all of the organization's items, backing the "Audit log" nav
+// page. Merges the same three sources used per item in getById. Every branch
+// is filtered by the flagged item's organization, and the two sources that
+// have their own organization_id are filtered by it as well.
+async function getGlobalAuditLog(scope, limit = 100) {
   const { rows } = await pool.query(
     `
     SELECT * FROM (
@@ -208,7 +238,8 @@ async function getGlobalAuditLog(limit = 100) {
              fi.patient_ref, fi.id AS flagged_item_id, p.name AS program_name
       FROM audit_events ae
       JOIN flagged_items fi ON fi.id = ae.flagged_item_id
-      JOIN programs p ON p.id = fi.program_id
+      JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+      WHERE fi.organization_id = $1 AND ae.organization_id = $1
 
       UNION ALL
 
@@ -216,7 +247,8 @@ async function getGlobalAuditLog(limit = 100) {
              fi.patient_ref, fi.id, p.name
       FROM review_log rl
       JOIN flagged_items fi ON fi.id = rl.flagged_item_id
-      JOIN programs p ON p.id = fi.program_id
+      JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+      WHERE fi.organization_id = $1
 
       UNION ALL
 
@@ -224,23 +256,25 @@ async function getGlobalAuditLog(limit = 100) {
              fi.patient_ref, fi.id, p.name
       FROM internal_notes n
       JOIN flagged_items fi ON fi.id = n.flagged_item_id
-      JOIN programs p ON p.id = fi.program_id
+      JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+      WHERE fi.organization_id = $1 AND n.organization_id = $1
     ) feed
     ORDER BY at DESC
-    LIMIT $1
+    LIMIT $2
     `,
-    [limit]
+    [organizationIdOf(scope), limit]
   );
   return rows;
 }
 
-async function updateStatus(id, status) {
+// null when the item doesn't exist in the caller's organization.
+async function updateStatus(scope, id, status) {
   const setSubmittedAt = status === 'submitted' ? ', submitted_at = now()' : '';
   const { rows } = await pool.query(
-    `UPDATE flagged_items SET status = $1${setSubmittedAt} WHERE id = $2 RETURNING *`,
-    [status, id]
+    `UPDATE flagged_items SET status = $1${setSubmittedAt} WHERE id = $2 AND organization_id = $3 RETURNING *`,
+    [status, id, organizationIdOf(scope)]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
-module.exports = { getAll, getOldestUnworked, getById, updateStatus, getGlobalAuditLog };
+module.exports = { getAll, getOldestUnworked, getById, updateStatus, getGlobalAuditLog, SORT_KEYS };

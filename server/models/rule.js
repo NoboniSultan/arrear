@@ -1,9 +1,14 @@
 const pool = require('../config/db');
-const { assertOrganizationId } = require('./organizationId');
+const { organizationIdOf } = require('./scope');
 
-async function getAll({ programId, status } = {}) {
-  const conditions = [];
-  const values = [];
+// Every query here is scoped to one organization (D14). Lookups and updates by
+// id return null when the rule doesn't exist or belongs to another
+// organization; callers answer 404 for both.
+
+// programId and status arrive validated by the controller.
+async function getAll(scope, { programId, status } = {}) {
+  const values = [organizationIdOf(scope)];
+  const conditions = ['r.organization_id = $1'];
 
   if (programId) {
     values.push(programId);
@@ -14,40 +19,38 @@ async function getAll({ programId, status } = {}) {
     conditions.push(`r.status = $${values.length}`);
   }
 
-  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-
   const { rows } = await pool.query(
     `
     SELECT r.*, p.name AS program_name, p.full_name AS program_full_name
     FROM rules r
-    JOIN programs p ON p.id = r.program_id
-    ${where}
-    ORDER BY r.updated_at DESC
+    JOIN programs p ON p.id = r.program_id AND p.organization_id = r.organization_id
+    WHERE ${conditions.join(' AND ')}
+    ORDER BY r.updated_at DESC, r.id DESC
     `,
     values
   );
   return rows;
 }
 
-async function getById(id) {
+async function getById(scope, id) {
   const { rows } = await pool.query(
     `
     SELECT r.*, p.name AS program_name, p.full_name AS program_full_name
     FROM rules r
-    JOIN programs p ON p.id = r.program_id
-    WHERE r.id = $1
+    JOIN programs p ON p.id = r.program_id AND p.organization_id = r.organization_id
+    WHERE r.id = $1 AND r.organization_id = $2
     `,
-    [id]
+    [id, organizationIdOf(scope)]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
 // The program must belong to the caller's organization: the INSERT ... SELECT
 // inserts nothing otherwise, and the caller gets null (a 400, never a row in
 // someone else's program). The composite foreign key from migration 004 is the
 // database's own backstop for the same rule.
-async function create({ organizationId, programId, name, description, sqlQuery, createdBy }) {
-  assertOrganizationId(organizationId);
+async function create(scope, { programId, name, description, sqlQuery, createdBy }) {
+  const organizationId = organizationIdOf(scope);
   const { rows } = await pool.query(
     `
     INSERT INTO rules (organization_id, program_id, name, description, sql_query, version, status, created_by)
@@ -64,7 +67,7 @@ async function create({ organizationId, programId, name, description, sqlQuery, 
 // Only touches fields that were actually passed — the controller is
 // responsible for checking whether the rule's current status allows edits
 // at all before calling this.
-async function update(id, { name, description, sqlQuery }) {
+async function update(scope, id, { name, description, sqlQuery }) {
   const { rows } = await pool.query(
     `
     UPDATE rules
@@ -72,30 +75,31 @@ async function update(id, { name, description, sqlQuery }) {
         description = coalesce($2, description),
         sql_query = coalesce($3, sql_query),
         updated_at = now()
-    WHERE id = $4
+    WHERE id = $4 AND organization_id = $5
     RETURNING *
     `,
-    [name, description, sqlQuery, id]
+    [name, description, sqlQuery, id, organizationIdOf(scope)]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
-async function setStatus(id, status) {
+async function setStatus(scope, id, status) {
   const { rows } = await pool.query(
-    `UPDATE rules SET status = $1, updated_at = now() WHERE id = $2 RETURNING *`,
-    [status, id]
+    `UPDATE rules SET status = $1, updated_at = now() WHERE id = $2 AND organization_id = $3 RETURNING *`,
+    [status, id, organizationIdOf(scope)]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
 // Called on review approval: the rule's SQL becomes the new finalized
 // version and the rule goes live.
-async function activateVersion(id, version) {
+async function activateVersion(scope, id, version) {
   const { rows } = await pool.query(
-    `UPDATE rules SET status = 'active', version = $1, updated_at = now() WHERE id = $2 RETURNING *`,
-    [version, id]
+    `UPDATE rules SET status = 'active', version = $1, updated_at = now()
+      WHERE id = $2 AND organization_id = $3 RETURNING *`,
+    [version, id, organizationIdOf(scope)]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
 module.exports = { getAll, getById, create, update, setStatus, activateVersion };
