@@ -125,11 +125,23 @@ async function snapshot() {
   return out;
 }
 
+// Public ids are random hex (D15), so one could contain "7777" by chance (a
+// few runs in a thousand). They are blanked out before looking for B's amounts.
+const UUID_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
 function expectNoLeak(body) {
-  const text = JSON.stringify(body);
+  const text = JSON.stringify(body).replace(UUID_ANYWHERE, '<id>');
   expect(text).not.toContain('ORG-B');
   expect(text).not.toContain('7777');
 }
+
+describe('expectNoLeak', () => {
+  it('ignores "7777" inside a public id but still catches B\'s amounts', () => {
+    expect(() => expectNoLeak({ id: '77770000-7777-4777-b777-777777777777' })).not.toThrow();
+    expect(() => expectNoLeak({ id: '77770000-7777-4777-b777-777777777777', total: 7777 })).toThrow();
+    expect(() => expectNoLeak({ openValue: 7777.77 })).toThrow();
+  });
+});
 
 let orgA;
 let orgB;

@@ -367,7 +367,8 @@ to refuse a missing Scope.
   for another organization's parent instead of relying on the foreign key to refuse it.
 - **The field names don't change.** `id`, `program_id`, `rule_id`, `flagged_item_id`,
   `programId`, `flaggedItemId` keep their names and now hold UUID strings. `organization_id`
-  no longer appears in any response, and `/api/auth/me` and login drop the user's and the
+  no longer appears in any of the API's own responses (rule preview's rows are the analyst's
+  query results; see "Not covered"), and `/api/auth/me` and login drop the user's and the
   organization's integer ids (the organization keeps its name and slug).
 - **One spelling per id.** `parsePublicId` (`server/controllers/params.js`) accepts only the
   canonical `8-4-4-4-12` hex form, in either case, and returns it in lower case. Anything else,
@@ -414,10 +415,22 @@ that malformed UUIDs are; `migrations.test.js` checks the backfill (distinct v4 
 from the previous build, the unique constraint, the rollback, and the lock timeout.
 
 **Not covered.**
-- **Rule preview** returns whatever the analyst's SQL selects, which can include integer ids.
-  Under the D13 interim rule preview runs only when every readable row is the caller's
-  organization's, so those ids reveal nothing about anyone else. The per-organization views
-  that replace that rule should expose `public_id`, not `id`.
+- **Rule preview still shows integer ids and `organization_id`.** It returns whatever the
+  analyst's SQL selects, and `arrear_readonly` can read every column of `programs` and
+  `flagged_items` (a table-level grant, migration 002), so `SELECT id, organization_id FROM
+  flagged_items` works. The D13 interim rule limits this to rows the caller's organization
+  owns, but that is not the same as revealing nothing about anyone else:
+  - the caller's own `organization_id` shows roughly how many organizations were created
+    before it;
+  - once another organization's rows are deleted (which D13 requires before preview works for
+    anyone else), the gaps they left in the shared sequences still show in the caller's ids,
+    so the caller can tell how many rows that organization had.
+  This is the same kind of residue D13 already accepts for the planner statistics, and it
+  predates this decision. The fix belongs with preview's real tenancy (per-organization views
+  instead of the interim rule): the views expose `public_id`, not `id` or `organization_id`.
+  Narrowing the grant to columns now would also work, but it is a change to `arrear_readonly`
+  (a security change, CLAUDE.md) and would break rule SQL that joins on `id`, so it waits for
+  the views. The meta-test in `publicIds.test.js` exempts this route for that reason.
 - **Users and organizations** have no public id. The API no longer returns their integer ids,
   and nothing in it takes one. A future route that names a user or an organization (inviting a
   member, switching organization) should add one first.

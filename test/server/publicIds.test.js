@@ -72,8 +72,11 @@ let fx;
 
 // Every kind of row the API returns, for org A, plus a program and items for
 // org B. Items are inserted alternately (B, A, B, A, ...) so the two
-// organizations' integer ids and creation times interleave. Two of A's items
-// share a creation time, so the order falls back to the internal id.
+// organizations' integer ids and creation times interleave. A's items are
+// deliberately not inserted oldest first, so creation order and id order
+// differ. Two of A's items share a creation time, and their public ids sort
+// the opposite way to their integer ids, so a tie broken by anything but the
+// integer id gives a different order.
 async function seed() {
   const programB = await insert('programs', { organization_id: orgB.id, name: 'B-PROG', full_name: 'B program', status: 'active' });
   const program = await insert('programs', { organization_id: orgA.id, name: 'A-PROG', full_name: 'A program', status: 'active' });
@@ -92,15 +95,19 @@ async function seed() {
   const review = await insert('rule_reviews', { rule_id: ruleInReview.id, reviewer: 'R', action: 'requested_changes', notes: 'n' });
 
   const tie = daysAgo(20);
+  const TIE_FIRST = 'ffffffff-ffff-4fff-bfff-ffffffffffff'; // lower integer id
+  const TIE_SECOND = '00000000-0000-4000-8000-000000000001'; // higher integer id
   const plan = [
-    ['B', daysAgo(40)], ['A', daysAgo(30)], ['B', daysAgo(25)], ['A', tie],
-    ['B', daysAgo(15)], ['A', tie], ['B', daysAgo(5)], ['A', daysAgo(2)],
+    ['B', daysAgo(45)], ['A', daysAgo(30)], ['B', daysAgo(25)], ['A', tie, TIE_FIRST],
+    ['B', daysAgo(15)], ['A', daysAgo(2)], ['B', daysAgo(5)], ['A', daysAgo(40)],
+    ['B', daysAgo(1)], ['A', tie, TIE_SECOND],
   ];
   const items = [];
   const itemsB = [];
-  for (const [org, createdAt] of plan) {
+  for (const [org, createdAt, publicId] of plan) {
     const isA = org === 'A';
     const item = await insert('flagged_items', {
+      ...(publicId ? { public_id: publicId } : {}),
       organization_id: isA ? orgA.id : orgB.id,
       program_id: isA ? program.id : programB.id,
       rule_id: isA ? ruleInReview.id : null,
@@ -319,8 +326,14 @@ describe('each kind of row comes back whole, under its public id', () => {
 
 describe('previous and next on the item page', () => {
   it('step through the organization\'s own items, oldest first, never reaching another organization\'s', async () => {
-    // A's items in creation order; the two that share a time fall back to id.
-    const expected = fx.items.map((i) => i.public_id);
+    // A's items oldest first; the two that share a time go by integer id.
+    const byAge = [...fx.items].sort((x, y) => x.created_at - y.created_at || x.id - y.id);
+    const expected = byAge.map((i) => i.public_id);
+    // The fixture is built so that neither id order nor public id order gives this.
+    expect(expected).not.toEqual([...fx.items].sort((x, y) => x.id - y.id).map((i) => i.public_id));
+    expect(expected).not.toEqual(
+      [...fx.items].sort((x, y) => x.created_at - y.created_at || (x.public_id < y.public_id ? -1 : 1)).map((i) => i.public_id)
+    );
     const first = await agentA.get(`/api/flagged-items/${expected[0]}`);
     expect(first.body.prevId).toBeNull();
 

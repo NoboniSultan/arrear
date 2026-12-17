@@ -194,8 +194,14 @@ integer ids stay in the database, unchanged.
 - **Rolling the code back** is safe: the previous build ignores the new column.
   Its links are the numeric ones again, so links made in between stop working.
 - **Rolling the migration back** (`npm run migrate:down`) drops the public ids.
-  Applying 005 again gives every row a new one, so every link made in between
-  stops working.
+  Roll the code back to the build before 005 **first**, and only then run
+  `migrate:down`. In the other order, the live build queries a column that no
+  longer exists (every request fails with a 500), and its start command
+  (`migrate:up`) applies 005 again the next time it restarts (on the free tier,
+  whenever it wakes from sleep), silently undoing the rollback. The older
+  build's `migrate:up` doesn't know 005, so it leaves the rollback alone.
+  Applying 005 again later gives every row a new id, so every link made in
+  between stops working.
 
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
