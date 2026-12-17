@@ -5,18 +5,19 @@ const { previewRule: runPreview } = require('../services/rulePreviewService');
 const { isReadOnlyQuery } = require('../services/sqlValidationService');
 const { SandboxError } = require('../services/sqlSandbox');
 const { scopeOf } = require('../models/scope');
-const { parseId, optionalChoice } = require('./params');
+const { parsePublicId, optionalChoice } = require('./params');
 
 const EDITABLE_STATUSES = ['draft', 'in_review'];
 const REVIEW_ACTIONS = ['approved', 'requested_changes', 'rejected'];
 const RULE_STATUSES = ['draft', 'in_review', 'active', 'archived'];
 const NOT_FOUND = { error: 'Rule not found' };
 
-// Every lookup below is scoped to the session's organization (D14). A rule in
-// another organization, a missing rule and a malformed id all answer the same
-// 404, so the response never reveals whether an id exists elsewhere.
+// Every lookup below is scoped to the session's organization (D14) and takes
+// a public id (D15). A rule in another organization, a missing rule and a
+// malformed id all answer the same 404, so the response never reveals whether
+// an id exists elsewhere.
 async function findRule(req) {
-  const id = parseId(req.params.id);
+  const id = parsePublicId(req.params.id);
   return id ? Rule.getById(scopeOf(req), id) : null;
 }
 
@@ -24,8 +25,8 @@ async function listRules(req, res) {
   try {
     let programId;
     if (req.query.program_id !== undefined && req.query.program_id !== '') {
-      programId = parseId(req.query.program_id);
-      if (!programId) return res.status(400).json({ error: 'program_id must be a positive integer' });
+      programId = parsePublicId(req.query.program_id);
+      if (!programId) return res.status(400).json({ error: 'program_id must be a valid id' });
     }
     const status = optionalChoice(req.query.status, 'status', RULE_STATUSES);
     if (status.error) return res.status(400).json({ error: status.error });
@@ -62,8 +63,8 @@ async function createRule(req, res) {
     if (!programId || !name || !sqlQuery) {
       return res.status(400).json({ error: 'programId, name, and sqlQuery are required' });
     }
-    const id = parseId(programId);
-    if (!id) return res.status(400).json({ error: 'programId must be a positive integer' });
+    const id = parsePublicId(programId);
+    if (!id) return res.status(400).json({ error: 'programId must be a valid id' });
     // Organization and author come from the session, never the request body.
     // A program in another organization looks exactly like a missing one.
     const rule = await Rule.create(scopeOf(req), {
@@ -211,13 +212,14 @@ async function reviewRule(req, res) {
     let updatedRule;
     if (action === 'approved') {
       const nextVersion = rule.version + 1;
-      await RuleVersion.create(scope, {
+      const version = await RuleVersion.create(scope, {
         ruleId: rule.id,
         version: nextVersion,
         sqlQuery: rule.sql_query,
         changeNotes: notes || 'Approved with no additional notes.',
         finalizedBy: reviewer,
       });
+      if (!version) return res.status(404).json(NOT_FOUND);
       updatedRule = await Rule.activateVersion(scope, rule.id, nextVersion);
     } else {
       updatedRule = await Rule.setStatus(scope, rule.id, 'draft');

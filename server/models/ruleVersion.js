@@ -1,25 +1,43 @@
 const pool = require('../config/db');
 const { organizationIdOf } = require('./scope');
 
+// What the API returns for a rule version. Public ids only (D15).
+const VERSION_COLUMNS = `
+  v.public_id AS id, r.public_id AS rule_id, v.version, v.sql_query, v.change_notes,
+  v.finalized_by, v.finalized_at`;
+
 // Permanent history — rows here are never updated or deleted after insert.
-// The organization is the caller's (from the session). If the rule belongs to
-// another organization, the composite foreign key rejects the insert.
+// ruleId is a public id. The organization is the rule's, and the rule must be
+// the caller's: the INSERT ... SELECT inserts nothing otherwise, and returns
+// null. The composite foreign key from migration 004 is the backstop.
 async function create(scope, { ruleId, version, sqlQuery, changeNotes, finalizedBy }) {
-  const organizationId = organizationIdOf(scope);
   const { rows } = await pool.query(
     `
-    INSERT INTO rule_versions (organization_id, rule_id, version, sql_query, change_notes, finalized_by)
-    VALUES ($1, $2, $3, $4, $5, $6)
-    RETURNING *
+    WITH inserted AS (
+      INSERT INTO rule_versions (organization_id, rule_id, version, sql_query, change_notes, finalized_by)
+      SELECT r.organization_id, r.id, $3, $4, $5, $6
+        FROM rules r
+       WHERE r.public_id = $1 AND r.organization_id = $2
+      RETURNING *
+    )
+    SELECT ${VERSION_COLUMNS}
+    FROM inserted v
+    JOIN rules r ON r.id = v.rule_id
     `,
-    [organizationId, ruleId, version, sqlQuery, changeNotes, finalizedBy]
+    [ruleId, organizationIdOf(scope), version, sqlQuery, changeNotes, finalizedBy]
   );
-  return rows[0];
+  return rows[0] || null;
 }
 
 async function getByRuleId(scope, ruleId) {
   const { rows } = await pool.query(
-    'SELECT * FROM rule_versions WHERE rule_id = $1 AND organization_id = $2 ORDER BY version DESC, id DESC',
+    `
+    SELECT ${VERSION_COLUMNS}
+    FROM rule_versions v
+    JOIN rules r ON r.id = v.rule_id AND r.organization_id = v.organization_id
+    WHERE r.public_id = $1 AND r.organization_id = $2
+    ORDER BY v.version DESC, v.id DESC
+    `,
     [ruleId, organizationIdOf(scope)]
   );
   return rows;

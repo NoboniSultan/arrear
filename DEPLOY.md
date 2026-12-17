@@ -178,6 +178,25 @@ event is backfilled into the `demo` organization. Nothing changes for users.
   organizations' data and memberships, then the organizations, by hand. Rolling
   back 003 as well also requires `demo` to be the only organization.
 
+**Upgrading to migration 005 (public ids):** every row the API returns gets a
+random `public_id`, and the API names rows only by it from now on (D15). The
+integer ids stay in the database, unchanged.
+- **Links change.** A bookmark or shared link with a number in it
+  (`/flagged-items/12`, `/programs/3/rules`) answers 404 after the deploy, and
+  nothing redirects it: a redirect from the number would bring back exactly the
+  counting D15 removes. Open the item from its list again; its new link stays
+  valid for good.
+- **During the deploy.** Render runs the migration while the previous build is
+  still serving. That build never mentions `public_id`; its inserts get one from
+  the column default. The same lock timeout as 004 applies: if the migration
+  fails with "canceling statement due to lock timeout", nothing was changed, so
+  redeploy.
+- **Rolling the code back** is safe: the previous build ignores the new column.
+  Its links are the numeric ones again, so links made in between stop working.
+- **Rolling the migration back** (`npm run migrate:down`) drops the public ids.
+  Applying 005 again gives every row a new one, so every link made in between
+  stops working.
+
 **Check before moving on:** `psql "<connection string>" -c "SELECT count(*) FROM flagged_items;"` should return 20.
 
 ### Rule preview's read-only login (do this once, after migrations have run)

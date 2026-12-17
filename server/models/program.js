@@ -5,6 +5,21 @@ const { organizationIdOf } = require('./scope');
 // Every query here is scoped to one organization (D14). recovery_summary has
 // no organization_id column yet (D13), so it is always read through a join to
 // its program, filtered by the program's organization.
+//
+// Programs are named by their public id (D15): every id these functions take
+// or return is one, and results are keyed by it.
+
+// What the API returns for a program: an explicit list, never p.*.
+function programColumns(alias) {
+  return `
+    ${alias}.public_id AS id, ${alias}.name, ${alias}.full_name, ${alias}.description, ${alias}.rules_version,
+    ${alias}.last_updated, ${alias}.status, ${alias}.min_estimated_value, ${alias}.encounter_lookback_months,
+    ${alias}.detection_run_schedule, ${alias}.require_coder_review, ${alias}.reflag_on_amendment,
+    ${alias}.email_digest_enabled`;
+}
+
+const CHANGE_COLUMNS = `
+  c.public_id AS id, p.public_id AS program_id, c.version, c.change_date, c.description`;
 
 function monthLabel(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
@@ -26,32 +41,43 @@ async function getAll(scope) {
   const thisQuarterMonths = currentQuarterMonths(today);
 
   const [programsResult, changelogResult, quarterRecoveredResult, flagsThisQuarterResult] = await Promise.all([
-    pool.query('SELECT * FROM programs WHERE organization_id = $1 ORDER BY name, id', [organizationId]),
     pool.query(
-      'SELECT * FROM rule_set_changes WHERE organization_id = $1 ORDER BY change_date DESC, id DESC',
+      `SELECT ${programColumns('p')} FROM programs p WHERE p.organization_id = $1 ORDER BY p.name, p.id`,
       [organizationId]
     ),
     pool.query(
       `
-      SELECT rs.program_id, coalesce(sum(rs.total_recovered), 0) AS total_recovered
+      SELECT ${CHANGE_COLUMNS}
+      FROM rule_set_changes c
+      JOIN programs p ON p.id = c.program_id AND p.organization_id = c.organization_id
+      WHERE c.organization_id = $1
+      ORDER BY c.change_date DESC, c.id DESC
+      `,
+      [organizationId]
+    ),
+    pool.query(
+      `
+      SELECT p.public_id AS program_id, coalesce(sum(rs.total_recovered), 0) AS total_recovered
       FROM recovery_summary rs
       JOIN programs p ON p.id = rs.program_id
       WHERE p.organization_id = $1 AND rs.period = ANY($2)
-      GROUP BY rs.program_id
+      GROUP BY p.public_id
       `,
       [organizationId, thisQuarterMonths]
     ),
     pool.query(
       `
-      SELECT program_id, count(*)::int AS flags_this_quarter
-      FROM flagged_items
-      WHERE organization_id = $1 AND created_at >= date_trunc('quarter', now())
-      GROUP BY program_id
+      SELECT p.public_id AS program_id, count(*)::int AS flags_this_quarter
+      FROM flagged_items fi
+      JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+      WHERE fi.organization_id = $1 AND fi.created_at >= date_trunc('quarter', now())
+      GROUP BY p.public_id
       `,
       [organizationId]
     ),
   ]);
 
+  // Keyed by the program's public id (the `id` of each program row).
   const changelogByProgram = {};
   for (const row of changelogResult.rows) {
     if (!changelogByProgram[row.program_id]) changelogByProgram[row.program_id] = [];
@@ -75,7 +101,7 @@ async function getAll(scope) {
 // null when the program doesn't exist or belongs to another organization.
 async function getById(scope, id) {
   const { rows } = await pool.query(
-    'SELECT * FROM programs WHERE id = $1 AND organization_id = $2',
+    `SELECT ${programColumns('p')} FROM programs p WHERE p.public_id = $1 AND p.organization_id = $2`,
     [id, organizationIdOf(scope)]
   );
   return rows[0] || null;
@@ -85,9 +111,9 @@ async function create(scope, { name, fullName, description, rulesVersion }) {
   const organizationId = organizationIdOf(scope);
   const { rows } = await pool.query(
     `
-    INSERT INTO programs (organization_id, name, full_name, description, rules_version, last_updated, status)
+    INSERT INTO programs AS p (organization_id, name, full_name, description, rules_version, last_updated, status)
     VALUES ($1, $2, $3, $4, $5, now(), 'paused')
-    RETURNING *
+    RETURNING ${programColumns('p')}
     `,
     [organizationId, name, fullName, description, rulesVersion]
   );
@@ -120,8 +146,9 @@ async function updateSettings(scope, id, patch) {
 
   values.push(id, organizationId);
   const { rows } = await pool.query(
-    `UPDATE programs SET ${setClauses.join(', ')}, last_updated = now()
-      WHERE id = $${values.length - 1} AND organization_id = $${values.length} RETURNING *`,
+    `UPDATE programs p SET ${setClauses.join(', ')}, last_updated = now()
+      WHERE p.public_id = $${values.length - 1} AND p.organization_id = $${values.length}
+      RETURNING ${programColumns('p')}`,
     values
   );
   return rows[0] || null;
@@ -147,7 +174,7 @@ async function getOverviewData(scope) {
     awaitingResult,
     oldestUnworked,
   ] = await Promise.all([
-    pool.query('SELECT id, name, full_name, status FROM programs WHERE organization_id = $1 ORDER BY name, id', [organizationId]),
+    pool.query('SELECT status FROM programs WHERE organization_id = $1', [organizationId]),
     pool.query(
       `
       SELECT rs.period, coalesce(sum(rs.total_recovered), 0) AS total_recovered
@@ -161,11 +188,11 @@ async function getOverviewData(scope) {
     ),
     pool.query(
       `
-      SELECT rs.program_id, p.name, p.full_name, coalesce(sum(rs.total_recovered), 0) AS total_recovered
+      SELECT p.public_id AS program_id, p.name, p.full_name, coalesce(sum(rs.total_recovered), 0) AS total_recovered
       FROM recovery_summary rs
       JOIN programs p ON p.id = rs.program_id
       WHERE p.organization_id = $1 AND rs.period = ANY($2)
-      GROUP BY rs.program_id, p.name, p.full_name
+      GROUP BY p.id, p.public_id, p.name, p.full_name
       `,
       [organizationId, thisQuarter]
     ),

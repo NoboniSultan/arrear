@@ -1,13 +1,15 @@
 // Parsing for values that arrive in the URL, query string or body. A value
 // that fails here never reaches SQL, so a bad id is a 404 (or a 400 for a
 // filter) instead of a Postgres error and a 500.
-const { MAX_INT4 } = require('../models/organizationId');
 
-// An id is a positive int4: a number, or (from a URL) a digit string with no
-// sign, spaces, leading zero or exponent. Returns null for anything else.
-function parseId(value) {
-  const n = typeof value === 'string' && /^[1-9][0-9]{0,9}$/.test(value) ? Number(value) : value;
-  return Number.isInteger(n) && n >= 1 && n <= MAX_INT4 ? n : null;
+// The API names rows only by their public id (D15): a UUID in the canonical
+// 8-4-4-4-12 hex form Postgres prints. Any other spelling Postgres would
+// accept (braces, no hyphens) is refused, so every row has one URL. Returns
+// the id in lower case, or null for anything else.
+const PUBLIC_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parsePublicId(value) {
+  return typeof value === 'string' && PUBLIC_ID.test(value) ? value.toLowerCase() : null;
 }
 
 // Query-string helpers. Each returns { value } or { error }. A missing or
@@ -61,4 +63,4 @@ function optionalChoiceList(raw, name, choices) {
   return items.length ? { value: items.join(',') } : { value: undefined };
 }
 
-module.exports = { parseId, optionalString, optionalInteger, optionalNumber, optionalChoice, optionalChoiceList };
+module.exports = { parsePublicId, optionalString, optionalInteger, optionalNumber, optionalChoice, optionalChoiceList };

@@ -43,8 +43,9 @@ afterAll(async () => {
   await pool.end();
 });
 
-async function orgOf(table, id) {
-  const { rows } = await pool.query(`SELECT organization_id FROM ${table} WHERE id = $1`, [id]);
+// `publicId` is an id from an API response (D15).
+async function orgOf(table, publicId) {
+  const { rows } = await pool.query(`SELECT organization_id FROM ${table} WHERE public_id = $1`, [publicId]);
   return rows[0]?.organization_id;
 }
 
@@ -57,10 +58,10 @@ async function flaggedItemIn(org) {
   const program = await createProgram({ organization: org, name: `P-${org.slug}` });
   const { rows } = await pool.query(
     `INSERT INTO flagged_items (organization_id, program_id, patient_ref, title)
-     VALUES ($1, $2, 'SYN-0001', 'Finding') RETURNING id`,
+     VALUES ($1, $2, 'SYN-0001', 'Finding') RETURNING public_id`,
     [org.id, program.id]
   );
-  return rows[0].id;
+  return rows[0].public_id;
 }
 
 describe('inserts take the organization from the session', () => {
@@ -69,7 +70,7 @@ describe('inserts take the organization from the session', () => {
       .post('/api/programs')
       .send({ name: 'NEW', fullName: 'New program', organizationId: orgB.id, organization_id: orgB.id });
     expect(res.status).toBe(201);
-    expect(res.body.organization_id).toBe(orgA.id);
+    expect(res.body).not.toHaveProperty('organization_id');
     expect(await orgOf('programs', res.body.id)).toBe(orgA.id);
   });
 
@@ -77,32 +78,37 @@ describe('inserts take the organization from the session', () => {
     const program = await createProgram({ organization: orgA });
     const res = await agentA
       .post('/api/rules')
-      .send({ programId: program.id, name: 'R', sqlQuery: 'SELECT 1', organizationId: orgB.id });
+      .send({ programId: program.public_id, name: 'R', sqlQuery: 'SELECT 1', organizationId: orgB.id });
     expect(res.status).toBe(201);
-    expect(res.body.organization_id).toBe(orgA.id);
+    expect(await orgOf('rules', res.body.id)).toBe(orgA.id);
   });
 
-  it('accepts programId as a digit string (the rules page sends the URL parameter)', async () => {
+  it('takes the program\'s public id, in either letter case (the rules page sends the URL parameter)', async () => {
     const program = await createProgram({ organization: orgA });
-    const res = await agentA.post('/api/rules').send({ programId: String(program.id), name: 'R', sqlQuery: 'SELECT 1' });
-    expect(res.status).toBe(201);
-    expect(res.body.program_id).toBe(program.id);
+    for (const programId of [program.public_id, program.public_id.toUpperCase()]) {
+      const res = await agentA.post('/api/rules').send({ programId, name: 'R', sqlQuery: 'SELECT 1' });
+      expect(res.status).toBe(201);
+      expect(res.body.program_id).toBe(program.public_id);
+    }
   });
 
   it('refuses a rule in another organization\'s program with 400 and inserts nothing', async () => {
     const programB = await createProgram({ organization: orgB });
-    const res = await agentA.post('/api/rules').send({ programId: programB.id, name: 'R', sqlQuery: 'SELECT 1' });
+    const res = await agentA.post('/api/rules').send({ programId: programB.public_id, name: 'R', sqlQuery: 'SELECT 1' });
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('Program not found');
     expect(await count('rules')).toBe(0);
   });
 
   it('answers a missing program exactly like another organization\'s', async () => {
-    const res = await agentA.post('/api/rules').send({ programId: 999999, name: 'R', sqlQuery: 'SELECT 1' });
+    const res = await agentA.post('/api/rules').send({
+      programId: '00000000-0000-4000-8000-000000000000', name: 'R', sqlQuery: 'SELECT 1',
+    });
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('Program not found');
   });
 
+  const uuid = '0b6f4c1e-8a7d-4f2b-9c3e-5d1a2b3c4d5e';
   it.each([
     ['a word', 'abc'],
     ['zero', 0],
@@ -111,8 +117,24 @@ describe('inserts take the organization from the session', () => {
     ['a number beyond int4', 2 ** 31],
     ['a padded string', ' 1'],
     ['an array', [1]],
+    ['an id in braces', `{${uuid}}`],
+    ['an id without hyphens', uuid.replace(/-/g, '')],
+    ['an id with a trailing space', `${uuid} `],
+    ['an array of ids', [uuid]],
   ])('refuses programId that is %s with 400', async (_label, programId) => {
     const res = await agentA.post('/api/rules').send({ programId, name: 'R', sqlQuery: 'SELECT 1' });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/programId/);
+    expect(await count('rules')).toBe(0);
+  });
+
+  // The integer ids are internal now (D15): the API no longer accepts them.
+  it.each([
+    ['a number', (program) => program.id],
+    ['a digit string', (program) => String(program.id)],
+  ])('refuses a program\'s own integer id as %s with 400', async (_label, idOf) => {
+    const program = await createProgram({ organization: orgA });
+    const res = await agentA.post('/api/rules').send({ programId: idOf(program), name: 'R', sqlQuery: 'SELECT 1' });
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/programId/);
     expect(await count('rules')).toBe(0);
@@ -122,12 +144,14 @@ describe('inserts take the organization from the session', () => {
     const itemId = await flaggedItemIn(orgA);
     const res = await agentA.post(`/api/flagged-items/${itemId}/notes`).send({ note: 'Checked.' });
     expect(res.status).toBe(201);
-    expect(res.body.organization_id).toBe(orgA.id);
+    expect(res.body).not.toHaveProperty('organization_id');
+    expect(res.body.flagged_item_id).toBe(itemId);
+    expect(await orgOf('internal_notes', res.body.id)).toBe(orgA.id);
   });
 
   it('cannot attach a note to another organization\'s flagged item', async () => {
-    // The scoped lookup answers 404 (D14). Behind it, the composite foreign
-    // key from migration 004 would refuse the row (orgScopedReads.test.js).
+    // The scoped lookup answers 404 (D14). Behind it, the insert finds the
+    // item only in the session organization (orgScopedReads.test.js).
     const itemB = await flaggedItemIn(orgB);
     const res = await agentA.post(`/api/flagged-items/${itemB}/notes`).send({ note: 'Cross-org' });
     expect(res.status).toBe(404);
@@ -137,11 +161,14 @@ describe('inserts take the organization from the session', () => {
 
   it('gives an approved rule\'s new version the rule\'s (and session\'s) organization', async () => {
     const program = await createProgram({ organization: orgA });
-    const created = await agentA.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT 1' });
+    const created = await agentA.post('/api/rules').send({ programId: program.public_id, name: 'R', sqlQuery: 'SELECT 1' });
     await agentA.post(`/api/rules/${created.body.id}/submit-for-review`);
     const res = await ownerAgentA.post(`/api/rules/${created.body.id}/review`).send({ action: 'approved' });
     expect(res.status).toBe(201);
-    const { rows } = await pool.query('SELECT organization_id FROM rule_versions WHERE rule_id = $1', [created.body.id]);
+    const { rows } = await pool.query(
+      'SELECT v.organization_id FROM rule_versions v JOIN rules r ON r.id = v.rule_id WHERE r.public_id = $1',
+      [created.body.id]
+    );
     expect(rows).toEqual([{ organization_id: orgA.id }]);
   });
 });
@@ -151,7 +178,7 @@ describe('reviewing another organization\'s rule', () => {
     const ownerB = await createUser({ role: 'owner', organization: orgB });
     const agentB = await loginAs(ownerB);
     const programB = await createProgram({ organization: orgB });
-    const created = await agentB.post('/api/rules').send({ programId: programB.id, name: 'B rule', sqlQuery: 'SELECT 1' });
+    const created = await agentB.post('/api/rules').send({ programId: programB.public_id, name: 'B rule', sqlQuery: 'SELECT 1' });
     expect((await agentB.post(`/api/rules/${created.body.id}/submit-for-review`)).status).toBe(200);
 
     const res = await ownerAgentA.post(`/api/rules/${created.body.id}/review`).send({ action, notes: 'from A' });
@@ -160,7 +187,7 @@ describe('reviewing another organization\'s rule', () => {
     expect(res.body.error).toBe('Rule not found');
     expect(await count('rule_reviews')).toBe(0);
     expect(await count('rule_versions')).toBe(0);
-    const { rows } = await pool.query('SELECT status, version FROM rules WHERE id = $1', [created.body.id]);
+    const { rows } = await pool.query('SELECT status, version FROM rules WHERE public_id = $1', [created.body.id]);
     expect(rows).toEqual([{ status: 'in_review', version: 1 }]);
   });
 });
@@ -197,7 +224,7 @@ describe('model inserts require a Scope', () => {
 describe('rule preview while another organization has data (D13)', () => {
   it('runs when every readable row is the session organization\'s', async () => {
     const program = await createProgram({ organization: orgA });
-    const rule = await agentA.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT name FROM programs' });
+    const rule = await agentA.post('/api/rules').send({ programId: program.public_id, name: 'R', sqlQuery: 'SELECT name FROM programs' });
     const res = await agentA.post(`/api/rules/${rule.body.id}/preview`).send({});
     expect(res.status).toBe(200);
     expect(res.body.sampleRows).toEqual([{ name: program.name }]);
@@ -205,7 +232,7 @@ describe('rule preview while another organization has data (D13)', () => {
 
   it('refuses (503) as soon as another organization has a row, without showing it', async () => {
     const program = await createProgram({ organization: orgA });
-    const rule = await agentA.post('/api/rules').send({ programId: program.id, name: 'R', sqlQuery: 'SELECT name FROM programs' });
+    const rule = await agentA.post('/api/rules').send({ programId: program.public_id, name: 'R', sqlQuery: 'SELECT name FROM programs' });
     await createProgram({ organization: orgB, name: 'SECRET-B' });
 
     const res = await agentA.post(`/api/rules/${rule.body.id}/preview`).send({});

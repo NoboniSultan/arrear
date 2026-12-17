@@ -1,5 +1,6 @@
 const pool = require('../config/db');
 const { organizationIdOf } = require('./scope');
+const { NOTE_COLUMNS } = require('./internalNote');
 
 // A null-prototype map, so a lookup like SORTABLE_COLUMNS.constructor finds
 // nothing instead of an inherited property.
@@ -15,6 +16,32 @@ const SORT_KEYS = Object.keys(SORTABLE_COLUMNS);
 // matches on organization. The composite foreign key from migration 004
 // already guarantees an item and its program share an organization; matching
 // it here as well costs nothing.
+
+// Rows are named by their public id (D15), in both directions: every id this
+// module takes is a public id, and every id it returns is one. The integer ids
+// stay inside SQL, for joins and ordering only.
+
+// What the API returns for a flagged item. An explicit list, never fi.*, so a
+// column added later (an integer id, organization_id) doesn't reach a
+// response unless someone adds it here. ITEM_JOINS supplies p and r.
+const ITEM_COLUMNS = `
+  fi.public_id AS id, fi.patient_ref, p.public_id AS program_id, fi.title, fi.criteria_matched,
+  fi.estimated_dollar_value, fi.status, fi.created_at, fi.submitted_at,
+  fi.encounter_date, fi.provider, fi.claim_number, fi.submit_by_date, fi.assignee,
+  fi.rule_set_version, fi.requires_second_review, r.public_id AS rule_id, fi.rule_version,
+  fi.narrative, fi.sources, fi.raf_delta, fi.plan_benchmark_annual, fi.months_remaining_in_year,
+  fi.contract_share_pct, fi.as_submitted_code, fi.as_submitted_description, fi.as_submitted_raf,
+  fi.proposed_code, fi.proposed_description, fi.proposed_raf,
+  p.name AS program_name, p.full_name AS program_full_name`;
+
+// rule_id may be NULL (items that predate rules), hence the LEFT JOIN.
+const ITEM_JOINS = `
+  JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+  LEFT JOIN rules r ON r.id = fi.rule_id AND r.organization_id = fi.organization_id`;
+
+const CHECKLIST_COLUMNS = `
+  c.public_id AS id, fi.public_id AS flagged_item_id, c.criterion, c.evidence_found,
+  c.source_label, c.met, c.sort_order`;
 
 // EPIC CLARITY INTEGRATION POINT: getAll/getById currently read rows that
 // db/seed.js inserted with synthetic data. Once Clarity access exists, the
@@ -94,9 +121,9 @@ async function getAll(scope, {
   // fi.id breaks ties, so paging is stable when sort values repeat.
   const { rows } = await pool.query(
     `
-    SELECT fi.*, p.name AS program_name, p.full_name AS program_full_name
+    SELECT ${ITEM_COLUMNS}
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+    ${ITEM_JOINS}
     ${where}
     ORDER BY ${sortColumn} ${sortOrder}, fi.id ${sortOrder}
     LIMIT $${values.length - 1} OFFSET $${values.length}
@@ -117,9 +144,9 @@ async function getAll(scope, {
 async function getOldestUnworked(scope, limit = 5) {
   const { rows } = await pool.query(
     `
-    SELECT fi.*, p.name AS program_name, p.full_name AS program_full_name
+    SELECT ${ITEM_COLUMNS}
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
+    ${ITEM_JOINS}
     WHERE fi.organization_id = $1 AND fi.status IN ('new', 'reviewed')
     ORDER BY fi.created_at ASC, fi.id ASC
     LIMIT $2
@@ -130,15 +157,15 @@ async function getOldestUnworked(scope, limit = 5) {
 }
 
 // null when the item doesn't exist or belongs to another organization: the
-// caller can't tell the two apart, and answers 404 for both.
+// caller can't tell the two apart, and answers 404 for both. `id` is a public id.
 async function getById(scope, id) {
   const organizationId = organizationIdOf(scope);
   const { rows } = await pool.query(
     `
-    SELECT fi.*, p.name AS program_name, p.full_name AS program_full_name
+    SELECT ${ITEM_COLUMNS}
     FROM flagged_items fi
-    JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
-    WHERE fi.id = $1 AND fi.organization_id = $2
+    ${ITEM_JOINS}
+    WHERE fi.public_id = $1 AND fi.organization_id = $2
     `,
     [id, organizationId]
   );
@@ -147,39 +174,67 @@ async function getById(scope, id) {
 
   // The item is the caller's, so its children are too (composite foreign
   // keys). Each child query still names the organization, so none of them is
-  // safe only because of the check above. review_log has no organization_id
-  // column yet (D13), so it is scoped through its flagged item.
+  // safe only because of the check above. Each reaches its rows through the
+  // item's public id, so the item's integer id is never needed out here.
+  // review_log has no organization_id column yet (D13), so it is scoped
+  // through its flagged item alone.
   const [checklistResult, auditEventsResult, reviewLogResult, notesResult, positionResult] = await Promise.all([
     pool.query(
-      'SELECT * FROM criteria_checklist WHERE flagged_item_id = $1 AND organization_id = $2 ORDER BY sort_order ASC, id ASC',
-      [id, organizationId]
-    ),
-    pool.query(
-      'SELECT * FROM audit_events WHERE flagged_item_id = $1 AND organization_id = $2 ORDER BY occurred_at ASC, id ASC',
+      `
+      SELECT ${CHECKLIST_COLUMNS}
+      FROM criteria_checklist c
+      JOIN flagged_items fi ON fi.id = c.flagged_item_id AND fi.organization_id = c.organization_id
+      WHERE fi.public_id = $1 AND fi.organization_id = $2
+      ORDER BY c.sort_order ASC, c.id ASC
+      `,
       [id, organizationId]
     ),
     pool.query(
       `
-      SELECT rl.* FROM review_log rl
+      SELECT ae.description, ae.actor, ae.occurred_at
+      FROM audit_events ae
+      JOIN flagged_items fi ON fi.id = ae.flagged_item_id AND fi.organization_id = ae.organization_id
+      WHERE fi.public_id = $1 AND fi.organization_id = $2
+      ORDER BY ae.occurred_at ASC, ae.id ASC
+      `,
+      [id, organizationId]
+    ),
+    pool.query(
+      `
+      SELECT rl.reviewer, rl.action, rl.timestamp
+      FROM review_log rl
       JOIN flagged_items fi ON fi.id = rl.flagged_item_id
-      WHERE rl.flagged_item_id = $1 AND fi.organization_id = $2
+      WHERE fi.public_id = $1 AND fi.organization_id = $2
       ORDER BY rl.timestamp ASC, rl.id ASC
       `,
       [id, organizationId]
     ),
     pool.query(
-      'SELECT * FROM internal_notes WHERE flagged_item_id = $1 AND organization_id = $2 ORDER BY created_at ASC, id ASC',
+      `
+      SELECT ${NOTE_COLUMNS}
+      FROM internal_notes n
+      JOIN flagged_items fi ON fi.id = n.flagged_item_id AND fi.organization_id = n.organization_id
+      WHERE fi.public_id = $1 AND fi.organization_id = $2
+      ORDER BY n.created_at ASC, n.id ASC
+      `,
       [id, organizationId]
     ),
-    // "Item 3 of 40" counts this organization's items only.
+    // "Item 3 of 40" and the previous/next arrows, over this organization's
+    // items only, oldest first. The neighbours are public ids, so the client
+    // never has to guess an id (D15).
     pool.query(
       `
-      SELECT position, total FROM (
-        SELECT id, row_number() OVER (ORDER BY created_at ASC, id ASC) AS position, count(*) OVER () AS total
+      SELECT position, total, prev_id, next_id FROM (
+        SELECT public_id,
+               row_number() OVER w AS position,
+               count(*) OVER () AS total,
+               lag(public_id) OVER w AS prev_id,
+               lead(public_id) OVER w AS next_id
         FROM flagged_items
         WHERE organization_id = $2
+        WINDOW w AS (ORDER BY created_at ASC, id ASC)
       ) ranked
-      WHERE ranked.id = $1
+      WHERE ranked.public_id = $1
       `,
       [id, organizationId]
     ),
@@ -216,13 +271,16 @@ async function getById(scope, id) {
     auditTrail.push({ description: 'Awaiting your disposition', actor: null, occurredAt: null, pending: true, daysOpen });
   }
 
+  const ranked = positionResult.rows[0];
   return {
     ...item,
     criteriaChecklist: checklistResult.rows,
     auditTrail,
     internalNotes: notesResult.rows,
-    position: positionResult.rows[0] ? Number(positionResult.rows[0].position) : null,
-    totalCount: positionResult.rows[0] ? Number(positionResult.rows[0].total) : null,
+    position: ranked ? Number(ranked.position) : null,
+    totalCount: ranked ? Number(ranked.total) : null,
+    prevId: ranked ? ranked.prev_id : null,
+    nextId: ranked ? ranked.next_id : null,
   };
 }
 
@@ -235,7 +293,7 @@ async function getGlobalAuditLog(scope, limit = 100) {
     `
     SELECT * FROM (
       SELECT 'detection' AS source, ae.description, ae.actor, ae.occurred_at AS at,
-             fi.patient_ref, fi.id AS flagged_item_id, p.name AS program_name
+             fi.patient_ref, fi.public_id AS flagged_item_id, p.name AS program_name
       FROM audit_events ae
       JOIN flagged_items fi ON fi.id = ae.flagged_item_id
       JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
@@ -244,7 +302,7 @@ async function getGlobalAuditLog(scope, limit = 100) {
       UNION ALL
 
       SELECT 'review', (initcap(rl.action) || ' by ' || rl.reviewer), rl.reviewer, rl.timestamp,
-             fi.patient_ref, fi.id, p.name
+             fi.patient_ref, fi.public_id, p.name
       FROM review_log rl
       JOIN flagged_items fi ON fi.id = rl.flagged_item_id
       JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
@@ -253,7 +311,7 @@ async function getGlobalAuditLog(scope, limit = 100) {
       UNION ALL
 
       SELECT 'note', ('Note added by ' || n.author), n.author, n.created_at,
-             fi.patient_ref, fi.id, p.name
+             fi.patient_ref, fi.public_id, p.name
       FROM internal_notes n
       JOIN flagged_items fi ON fi.id = n.flagged_item_id
       JOIN programs p ON p.id = fi.program_id AND p.organization_id = fi.organization_id
@@ -267,11 +325,21 @@ async function getGlobalAuditLog(scope, limit = 100) {
   return rows;
 }
 
-// null when the item doesn't exist in the caller's organization.
+// null when the item doesn't exist in the caller's organization. Returns the
+// item in the same shape as the list.
 async function updateStatus(scope, id, status) {
   const setSubmittedAt = status === 'submitted' ? ', submitted_at = now()' : '';
   const { rows } = await pool.query(
-    `UPDATE flagged_items SET status = $1${setSubmittedAt} WHERE id = $2 AND organization_id = $3 RETURNING *`,
+    `
+    WITH updated AS (
+      UPDATE flagged_items SET status = $1${setSubmittedAt}
+       WHERE public_id = $2 AND organization_id = $3
+      RETURNING *
+    )
+    SELECT ${ITEM_COLUMNS}
+    FROM updated fi
+    ${ITEM_JOINS}
+    `,
     [status, id, organizationIdOf(scope)]
   );
   return rows[0] || null;

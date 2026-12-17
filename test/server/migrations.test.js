@@ -516,7 +516,7 @@ describe('004_org_scoped_data', () => {
   it('runs on an empty database even without "demo"', async () => {
     await upTo003();
     await client.query("DELETE FROM organizations WHERE slug = 'demo'");
-    expect(await migrate()).toEqual(['004_org_scoped_data']);
+    expect(await migrate({ count: 1 })).toEqual(['004_org_scoped_data']);
   });
 
   it('keeps inserts from the previous build working while "demo" is the only organization', async () => {
@@ -627,5 +627,153 @@ describe('004_org_scoped_data', () => {
     }
     expect(await appliedMigrations()).toEqual(migrationsTo('003_organizations'));
     expect(await orgColumns()).toEqual([]);
+  }, 30000);
+});
+
+describe('005_public_ids', () => {
+  const upTo004 = () => migrateTo('004_org_scoped_data');
+
+  // Every table whose rows the API returns gets a public id; these never do.
+  const PUBLIC_ID_TABLES = [
+    'criteria_checklist', 'flagged_items', 'internal_notes', 'programs', 'review_log',
+    'rule_reviews', 'rule_set_changes', 'rule_versions', 'rules',
+  ];
+
+  // One row in every data table, the way code before 005 inserts them (no
+  // public_id). Two rows in programs, so "distinct" means something.
+  async function insertRows() {
+    const id = async (sql, params) => (await client.query(sql, params)).rows[0].id;
+    const { rows: [demo] } = await client.query("SELECT id FROM organizations WHERE slug = 'demo'");
+    const o = demo.id;
+    const programId = await id("INSERT INTO programs (organization_id, name) VALUES ($1, 'P1') RETURNING id", [o]);
+    await client.query("INSERT INTO programs (organization_id, name) VALUES ($1, 'P2')", [o]);
+    await client.query(
+      "INSERT INTO rule_set_changes (organization_id, program_id, version, change_date, description) VALUES ($1, $2, '1', '2026-01-01', 'd')",
+      [o, programId]
+    );
+    const ruleId = await id(
+      "INSERT INTO rules (organization_id, program_id, name, sql_query) VALUES ($1, $2, 'R', 'SELECT 1') RETURNING id",
+      [o, programId]
+    );
+    await client.query("INSERT INTO rule_versions (organization_id, rule_id, version, sql_query) VALUES ($1, $2, 1, 'SELECT 1')", [o, ruleId]);
+    await client.query("INSERT INTO rule_reviews (rule_id, reviewer, action) VALUES ($1, 'x', 'approved')", [ruleId]);
+    const itemId = await id(
+      "INSERT INTO flagged_items (organization_id, program_id, patient_ref) VALUES ($1, $2, 'SYN-0001') RETURNING id",
+      [o, programId]
+    );
+    await client.query("INSERT INTO criteria_checklist (organization_id, flagged_item_id, criterion) VALUES ($1, $2, 'c')", [o, itemId]);
+    await client.query("INSERT INTO audit_events (organization_id, flagged_item_id, event_type, description) VALUES ($1, $2, 'e', 'd')", [o, itemId]);
+    await client.query("INSERT INTO internal_notes (organization_id, flagged_item_id, author, note) VALUES ($1, $2, 'x', 'n')", [o, itemId]);
+    await client.query("INSERT INTO review_log (flagged_item_id, reviewer, action) VALUES ($1, 'x', 'reviewed')", [itemId]);
+    await client.query("INSERT INTO recovery_summary (program_id, period) VALUES ($1, '2026-01')", [programId]);
+  }
+
+  async function publicIdColumns() {
+    const { rows } = await client.query(
+      `SELECT table_name, data_type, is_nullable, column_default FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = 'public_id' ORDER BY table_name`
+    );
+    return rows;
+  }
+
+  async function publicIdConstraints() {
+    const { rows } = await client.query(
+      "SELECT conname FROM pg_constraint WHERE conname LIKE '%public_id_key' AND contype = 'u' ORDER BY 1"
+    );
+    return rows.map((r) => r.conname);
+  }
+
+  // Per table: rows, rows with a public id, distinct public ids, and how many
+  // are version 4 UUIDs.
+  async function publicIdStats() {
+    const result = {};
+    for (const table of PUBLIC_ID_TABLES) {
+      const { rows } = await client.query(
+        `SELECT count(*)::int AS n, count(public_id)::int AS with_id, count(DISTINCT public_id)::int AS distinct_ids,
+                count(*) FILTER (WHERE uuid_extract_version(public_id) = 4)::int AS v4
+           FROM ${table}`
+      );
+      result[table] = rows[0];
+    }
+    return result;
+  }
+
+  async function publicIds(table) {
+    const { rows } = await client.query(`SELECT id, public_id FROM ${table} ORDER BY id`);
+    return rows;
+  }
+
+  const allFilled = (stats) => Object.values(stats).every((s) => s.n > 0 && s.with_id === s.n && s.distinct_ids === s.n && s.v4 === s.n);
+
+  it('gives every existing row a distinct random public id, on exactly the tables the API returns', async () => {
+    await upTo004();
+    await insertRows();
+
+    expect(await migrate()).toEqual(ALL_MIGRATIONS.slice(ALL_MIGRATIONS.indexOf('005_public_ids')));
+
+    expect(await publicIdColumns()).toEqual(
+      PUBLIC_ID_TABLES.map((t) => ({ table_name: t, data_type: 'uuid', is_nullable: 'NO', column_default: 'gen_random_uuid()' }))
+    );
+    expect(await publicIdConstraints()).toEqual(PUBLIC_ID_TABLES.map((t) => `${t}_public_id_key`).sort());
+    const stats = await publicIdStats();
+    expect(allFilled(stats), JSON.stringify(stats)).toBe(true);
+    expect(stats.programs.n).toBe(2);
+  });
+
+  it('keeps inserts from the previous build working: they get a public id', async () => {
+    await migrate();
+    await insertRows();
+    const stats = await publicIdStats();
+    expect(allFilled(stats), JSON.stringify(stats)).toBe(true);
+  });
+
+  it('refuses a duplicate public id', async () => {
+    await migrate();
+    await insertRows();
+    const [first] = await publicIds('programs');
+    await expect(
+      client.query(
+        "INSERT INTO programs (organization_id, name, public_id) SELECT organization_id, 'dup', public_id FROM programs WHERE id = $1",
+        [first.id]
+      )
+    ).rejects.toThrow(/programs_public_id_key/);
+  });
+
+  it('rolls back cleanly, keeping every row, and applies again with new ids', async () => {
+    await upTo004();
+    await insertRows();
+    expect(await migrate({ count: 1 })).toEqual(['005_public_ids']);
+    const before = await publicIds('flagged_items');
+
+    expect(await migrate({ direction: 'down' })).toEqual(['005_public_ids']);
+    expect(await publicIdColumns()).toEqual([]);
+    expect(await publicIdConstraints()).toEqual([]);
+    const { rows } = await client.query('SELECT count(*)::int AS n FROM flagged_items');
+    expect(rows[0].n).toBe(before.length);
+
+    expect(await migrate({ count: 1 })).toEqual(['005_public_ids']);
+    const after = await publicIds('flagged_items');
+    expect(after.map((r) => r.id)).toEqual(before.map((r) => r.id));
+    expect(after[0].public_id).not.toBe(before[0].public_id);
+    expect(allFilled(await publicIdStats())).toBe(true);
+  });
+
+  it('gives up after its lock timeout instead of queueing behind live traffic, and changes nothing', async () => {
+    await upTo004();
+    const app = new Client(scratchConfig);
+    await app.connect();
+    try {
+      await app.query('BEGIN');
+      await app.query('LOCK TABLE review_log IN ACCESS SHARE MODE');
+
+      const started = Date.now();
+      await expect(migrate()).rejects.toThrow(/lock timeout/);
+      expect(Date.now() - started).toBeLessThan(15000);
+    } finally {
+      await app.query('ROLLBACK').catch(() => {});
+      await app.end();
+    }
+    expect(await appliedMigrations()).toEqual(migrationsTo('004_org_scoped_data'));
+    expect(await publicIdColumns()).toEqual([]);
   }, 30000);
 });

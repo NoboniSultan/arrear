@@ -22,7 +22,7 @@ describe('rule preview without a sandbox login', () => {
     await resetDb();
     const program = await createProgram();
     agent = await loginAs(await createUser({ role: 'analyst' }));
-    const res = await agent.post('/api/rules').send({ programId: program.id, name: 'Rule', sqlQuery: 'SELECT 1' });
+    const res = await agent.post('/api/rules').send({ programId: program.public_id, name: 'Rule', sqlQuery: 'SELECT 1' });
     rule = res.body;
   });
 

@@ -20,6 +20,7 @@ add a new entry that supersedes the old one. Don't edit history.
 | D12 | Delete the duplicate screenshots zip | 2026-12-04 |
 | D13 | Organization data: composite keys and a transitional trigger; the sandbox refuses mixed-organization data until reads are scoped | 2026-12-15 |
 | D14 | Every model function takes a Scope; another organization's id is a 404 | 2026-12-16 |
+| D15 | The API names rows by a random public id; integer ids never leave the server | 2026-12-17 |
 
 ---
 
@@ -337,11 +338,91 @@ to refuse a missing Scope.
   roughly how many rows other organizations created in between (never what is in them), and an
   id that is missing from an organization's own range almost certainly exists elsewhere, which
   weakens the 404-not-403 reasoning above. The fix is non-sequential public ids (a new
-  migration), worth doing before a second real organization is onboarded.
+  migration), worth doing before a second real organization is onboarded. *(Fixed 2026-12-17,
+  D15.)*
 - The item page's previous/next arrows step to id − 1 and id + 1 and compare the id with
   `totalCount` (client, `ItemDetailPage.jsx`). That only works while one organization's ids are
   1..N. With a second organization the arrows would skip or land on 404s. The server should
-  return the neighbouring ids.
+  return the neighbouring ids. *(Fixed 2026-12-17, D15: the server returns `prevId` and
+  `nextId`.)*
 
 **Implemented 2026-12-16 (`feature/org-scoped-reads`).**
+
+## D15: The API names rows by a random public id; integer ids never leave the server
+
+**Decision.**
+- **A random `public_id` on every row the API returns.** Migration 005 adds
+  `public_id UUID NOT NULL DEFAULT gen_random_uuid()`, unique, to `programs`,
+  `rule_set_changes`, `rules`, `rule_versions`, `rule_reviews`, `flagged_items`,
+  `criteria_checklist`, `internal_notes` and `review_log`. `audit_events` and
+  `recovery_summary` don't get one: the API never names one of their rows.
+- **Integer ids stay, inside the database.** Every primary key, foreign key, join and the
+  composite keys from D13 keep using them. Nothing about the schema's integrity changes.
+- **Integer ids never cross the API, in either direction.** Models select explicit columns,
+  never `t.*`, with the public ids in place of the integers (`fi.public_id AS id`,
+  `p.public_id AS program_id`). Every id a model function takes is a public id: lookups and
+  updates match `public_id` plus the organization, and inserts find their parent with
+  `INSERT … SELECT … WHERE parent.public_id = $1 AND parent.organization_id = $2`, so even
+  `rule_versions` and `internal_notes` (which have their own `organization_id`) insert nothing
+  for another organization's parent instead of relying on the foreign key to refuse it.
+- **The field names don't change.** `id`, `program_id`, `rule_id`, `flagged_item_id`,
+  `programId`, `flaggedItemId` keep their names and now hold UUID strings. `organization_id`
+  no longer appears in any response, and `/api/auth/me` and login drop the user's and the
+  organization's integer ids (the organization keeps its name and slug).
+- **One spelling per id.** `parsePublicId` (`server/controllers/params.js`) accepts only the
+  canonical `8-4-4-4-12` hex form, in either case, and returns it in lower case. Anything else,
+  including an integer id and the other spellings Postgres would accept (braces, no hyphens), is
+  the same 404 as a missing row (400 for `programId` in a body or `program_id` in a query).
+- **The item page's arrows come from the server.** `GET /api/flagged-items/:id` returns
+  `prevId` and `nextId`: the neighbouring items in the organization, oldest first, with the
+  internal id breaking ties, the same order as "item 3 of 40".
+- **Old numeric links are not redirected.** They answer 404.
+
+**Why.**
+- *The leak.* With one sequence for all organizations, the gaps in an organization's own ids
+  show how much other organizations are creating, and an id missing from its own range almost
+  certainly exists in someone else's (which undercuts the 404-not-403 reasoning in D14).
+  Random ids carry no order and no count.
+- *A stored UUID, not encrypted integers.* Encrypting ids at the API boundary (Hashids, or a
+  block cipher over the integer) needs no migration, but it needs a secret key in every
+  environment, rotating that key breaks every link ever made, and a weak scheme can be reversed.
+  A stored random UUID needs no secret, never changes, and Postgres checks its format.
+- *Version 4, not version 7.* A v7 UUID starts with its creation time, so it sorts well in an
+  index, but it tells anyone holding the id when the row was made and in what order. The
+  tables are small enough that index locality doesn't matter.
+- *Keep the integers.* Making the UUID the primary key would mean rewriting every foreign key
+  and the composite keys from D13, for no gain in what the API exposes.
+- *Keep the field names.* The client treats ids as opaque strings already, so only three spots
+  changed: the arrows, and two places that converted an id with `Number()`. Renaming every field
+  to `publicId` would touch every component and every test for nothing.
+- *No redirect.* A redirect from `/flagged-items/12` would answer "does 12 exist?", which is
+  the enumeration this removes. There are no outside users yet, so no links to keep.
+
+**Tests.** `test/server/publicIds.test.js`:
+- **No integer ids anywhere.** A meta-test calls every registered route successfully and
+  fails if any `id`, `*_id` or `*Id` field anywhere in a response is not a version 4 UUID (or
+  null), or if any organization id appears. A route added without a case fails it, as in D14.
+- **Nothing dropped.** For each table with a public id, the response carries every column
+  except `organization_id` and `public_id`, its `id` is that row's public id, and each foreign
+  id is the public id of the row it points at.
+- **The arrows.** Walking `nextId` from the first item visits exactly the organization's
+  items, in order, with matching positions, while another organization's items interleave with
+  them in both creation time and integer id.
+
+Also: `orgScopedReads.test.js` checks that an organization's own integer ids are a 404 and
+that malformed UUIDs are; `migrations.test.js` checks the backfill (distinct v4 ids), inserts
+from the previous build, the unique constraint, the rollback, and the lock timeout.
+
+**Not covered.**
+- **Rule preview** returns whatever the analyst's SQL selects, which can include integer ids.
+  Under the D13 interim rule preview runs only when every readable row is the caller's
+  organization's, so those ids reveal nothing about anyone else. The per-organization views
+  that replace that rule should expose `public_id`, not `id`.
+- **Users and organizations** have no public id. The API no longer returns their integer ids,
+  and nothing in it takes one. A future route that names a user or an organization (inviting a
+  member, switching organization) should add one first.
+- **Creation time** is still visible (`created_at` and friends), as it was before. Only the
+  count and order hidden in the ids are gone.
+
+**Implemented 2026-12-17 (`feature/public-ids`).**
 

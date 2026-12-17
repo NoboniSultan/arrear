@@ -17,13 +17,14 @@ async function logAttempt(email, success, ipAddress) {
 
 // The shape login and /me both return. `role` is the user's role in the
 // session's organization (D8), so the client reads it exactly as before.
+// No integer ids (D15): the user's and the organization's come from global
+// sequences, and the client needs neither. The slug names the organization.
 function currentUserBody({ user, membership, organization }) {
   return {
-    id: user.id,
     email: user.email,
     full_name: user.full_name,
     role: membership.role,
-    organization: { id: organization.id, name: organization.name, slug: organization.slug },
+    organization: { name: organization.name, slug: organization.slug },
   };
 }
 

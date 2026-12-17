@@ -44,11 +44,10 @@ describe('login opens an organization', () => {
     const res = await login(user);
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
-      id: user.id,
       email: user.email,
       full_name: user.full_name,
       role: 'owner',
-      organization: { id: org.id, name: 'North Clinic', slug: 'north-clinic' },
+      organization: { name: 'North Clinic', slug: 'north-clinic' },
     });
 
     const agent = await loginAs(user);
@@ -84,13 +83,13 @@ describe('login opens an organization', () => {
 
     const res = await login(user);
     expect(res.status).toBe(200);
-    expect(res.body.organization.id).toBe(orgB.id);
+    expect(res.body.organization.slug).toBe(orgB.slug);
     expect(res.body.role).toBe('owner');
     expect(await lastAttemptSucceeded(user.email)).toBe(true);
 
     const agent = await loginAs(user);
     const me = await agent.get('/api/auth/me');
-    expect(me.body.organization.id).toBe(orgB.id);
+    expect(me.body.organization.slug).toBe(orgB.slug);
   });
 
   it('skips an earlier membership in a deactivated organization and opens the active one', async () => {
@@ -101,7 +100,7 @@ describe('login opens an organization', () => {
 
     const res = await login(user);
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ role: 'analyst', organization: { id: open.id } });
+    expect(res.body).toMatchObject({ role: 'analyst', organization: { slug: open.slug } });
   });
 
   it('opens the oldest active membership when there are several', async () => {
@@ -111,7 +110,7 @@ describe('login opens an organization', () => {
     await addMembership(user, second, { role: 'owner' });
 
     const res = await login(user);
-    expect(res.body.organization.id).toBe(first.id);
+    expect(res.body.organization.slug).toBe(first.slug);
     expect(res.body.role).toBe('analyst');
   });
 
@@ -123,7 +122,7 @@ describe('login opens an organization', () => {
     await addMembership(user, lowId, { role: 'analyst' });
 
     let res = await login(user);
-    expect(res.body).toMatchObject({ role: 'owner', organization: { id: highId.id } });
+    expect(res.body).toMatchObject({ role: 'owner', organization: { slug: highId.slug } });
 
     // Backdate the later-inserted membership: now it is the oldest.
     await pool.query(
@@ -131,7 +130,7 @@ describe('login opens an organization', () => {
       [user.id, lowId.id]
     );
     res = await login(user);
-    expect(res.body).toMatchObject({ role: 'analyst', organization: { id: lowId.id } });
+    expect(res.body).toMatchObject({ role: 'analyst', organization: { slug: lowId.slug } });
   });
 });
 
@@ -189,7 +188,7 @@ describe('every request re-checks the membership', () => {
       await addMembership(user, otherOrg, { role: 'owner' });
       const meAgent = await loginAs(user);
       const routeAgent = await loginAs(user);
-      expect((await meAgent.get('/api/auth/me')).body.organization.id).toBe(sessionOrg.id);
+      expect((await meAgent.get('/api/auth/me')).body.organization.slug).toBe(sessionOrg.slug);
 
       await change(user, sessionOrg);
 
@@ -197,7 +196,7 @@ describe('every request re-checks the membership', () => {
       expect((await routeAgent.get('/api/programs')).status).toBe(401);
       // Logging in again opens the organization they still belong to.
       const again = await login(user);
-      expect(again.body).toMatchObject({ role: 'owner', organization: { id: otherOrg.id } });
+      expect(again.body).toMatchObject({ role: 'owner', organization: { slug: otherOrg.slug } });
     });
   }
 
@@ -210,11 +209,16 @@ describe('every request re-checks the membership', () => {
 });
 
 describe('roles come from the membership in the session organization', () => {
-  // The program is in the organization the session opened.
+  // The program is in the organization the session opened. /me names it by
+  // slug only (D15), so look its id up.
   async function ruleInReview(agent) {
     const me = await agent.get('/api/auth/me');
-    const program = await createProgram({ organization: me.body.organization });
-    const created = await agent.post('/api/rules').send({ programId: program.id, name: 'Rule', sqlQuery: 'SELECT 1' });
+    const { rows: [organization] } = await pool.query(
+      'SELECT id FROM organizations WHERE slug = $1',
+      [me.body.organization.slug]
+    );
+    const program = await createProgram({ organization });
+    const created = await agent.post('/api/rules').send({ programId: program.public_id, name: 'Rule', sqlQuery: 'SELECT 1' });
     expect(created.status).toBe(201);
     const submitted = await agent.post(`/api/rules/${created.body.id}/submit-for-review`);
     expect(submitted.status).toBe(200);
@@ -231,7 +235,7 @@ describe('roles come from the membership in the session organization', () => {
     await pool.query("UPDATE users SET role = 'owner' WHERE id = $1", [user.id]);
 
     const agent = await loginAs(user);
-    expect((await agent.get('/api/auth/me')).body).toMatchObject({ role: 'analyst', organization: { id: analystOrg.id } });
+    expect((await agent.get('/api/auth/me')).body).toMatchObject({ role: 'analyst', organization: { slug: analystOrg.slug } });
 
     const rule = await ruleInReview(agent);
     const res = await agent.post(`/api/rules/${rule.id}/review`).send({ action: 'approved' });

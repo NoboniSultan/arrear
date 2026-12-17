@@ -12,13 +12,15 @@
 //   - every model function refuses anything but a real Scope, and the
 //     by-id updates and inserts refuse another organization's id on their own;
 //   - id and filter validation.
+//
+// Rows are inserted directly, so the fixture has both ids: `id` (internal,
+// for inserts) and `public_id` (what the API takes and returns, D15).
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const {
-  app,
   pool,
   resetDb,
   createUser,
@@ -26,6 +28,7 @@ const {
   loginAs,
 } = require('../helpers/server.cjs');
 const { assertTestDatabaseName } = require('../helpers/testDb.cjs');
+const { registeredRoutes } = require('../helpers/routes.cjs');
 const { endDefaultSandbox } = require('../../server/services/sqlSandbox.js');
 const { scopeFor, scopeOf, organizationIdOf } = require('../../server/models/scope.js');
 const { MAX_PAGE_SIZE } = require('../../server/controllers/flaggedItemsController.js');
@@ -40,15 +43,7 @@ const MODELS = {
   ruleVersion: require('../../server/models/ruleVersion.js'),
 };
 
-const ROUTERS = {
-  '/api/auth': require('../../server/routes/auth.js'),
-  '/api/flagged-items': require('../../server/routes/flaggedItems.js'),
-  '/api/programs': require('../../server/routes/programs.js'),
-  '/api/reports': require('../../server/routes/reports.js'),
-  '/api/rules': require('../../server/routes/rules.js'),
-};
-
-const MISSING_ID = 2147483647;
+const MISSING_ID = '00000000-0000-4000-8000-000000000000';
 
 // Tables whose rows a request could create or change. A refused request must
 // leave every one of them exactly as it was.
@@ -182,7 +177,7 @@ describe('the fixture is not vacuous', () => {
     expect(list.body.total).toBe(2);
     expect(list.body.openValue).toBe(7777.77);
     expect(JSON.stringify(list.body)).toContain('ORG-B');
-    const item = await agentB.get(`/api/flagged-items/${b.item.id}`);
+    const item = await agentB.get(`/api/flagged-items/${b.item.public_id}`);
     expect(item.status).toBe(200);
     expect(item.body.title).toBe('ORG-B finding');
   });
@@ -195,7 +190,7 @@ describe('lists and summaries show only the session organization', () => {
     expect(res.body.total).toBe(2);
     expect(res.body.openCount).toBe(1);
     expect(res.body.openValue).toBe(100);
-    expect(res.body.items.map((i) => i.id).sort()).toEqual([a.item.id, a.submitted.id].sort());
+    expect(res.body.items.map((i) => i.id).sort()).toEqual([a.item.public_id, a.submitted.public_id].sort());
     expectNoLeak(res.body);
   });
 
@@ -215,7 +210,7 @@ describe('lists and summaries show only the session organization', () => {
   });
 
   it('GET /api/flagged-items/:id counts position within the organization', async () => {
-    const res = await agentA.get(`/api/flagged-items/${a.item.id}`);
+    const res = await agentA.get(`/api/flagged-items/${a.item.public_id}`);
     expect(res.status).toBe(200);
     expect(res.body.position).toBe(1);
     expect(res.body.totalCount).toBe(2);
@@ -231,7 +226,7 @@ describe('lists and summaries show only the session organization', () => {
     const res = await agentA.get('/api/audit-log');
     expect(res.status).toBe(200);
     expect(res.body).toHaveLength(3);
-    expect(res.body.every((e) => e.flagged_item_id === a.item.id)).toBe(true);
+    expect(res.body.every((e) => e.flagged_item_id === a.item.public_id)).toBe(true);
     expect(res.body.map((e) => e.source).sort()).toEqual(['detection', 'note', 'review']);
     expectNoLeak(res.body);
   });
@@ -241,7 +236,7 @@ describe('lists and summaries show only the session organization', () => {
     expect(res.status).toBe(200);
     expect(res.body).toHaveLength(1);
     const [program] = res.body;
-    expect(program.id).toBe(a.program.id);
+    expect(program.id).toBe(a.program.public_id);
     expect(program.recoveredThisQuarter).toBe(1000);
     // A's items are 9-10 days old, so early in a quarter they belong to the
     // previous one: count what the database says is this quarter's.
@@ -268,31 +263,31 @@ describe('lists and summaries show only the session organization', () => {
         { period: PRIOR_QUARTER_MONTH, totalRecovered: 500 },
         { period: THIS_MONTH, totalRecovered: 1000 },
       ],
-      recoveredByProgram: [{ programId: a.program.id, name: 'ORG-A-PROG', fullName: 'ORG-A program', totalRecovered: 1000 }],
+      recoveredByProgram: [{ programId: a.program.public_id, name: 'ORG-A-PROG', fullName: 'ORG-A program', totalRecovered: 1000 }],
     });
     // A's deadline is 30 days out, B's 3.
     expect(res.body.awaitingSubmission.nearestDeadlineDays).toBeGreaterThan(20);
-    expect(res.body.oldestUnworkedFlags.map((f) => f.id)).toEqual([a.item.id]);
+    expect(res.body.oldestUnworkedFlags.map((f) => f.id)).toEqual([a.item.public_id]);
     expectNoLeak(res.body);
   });
 
   it('GET /api/rules, with and without another organization\'s program_id', async () => {
     const all = await agentA.get('/api/rules');
     expect(all.status).toBe(200);
-    expect(all.body.map((r) => r.id)).toEqual([a.rule.id]);
+    expect(all.body.map((r) => r.id)).toEqual([a.rule.public_id]);
     expectNoLeak(all.body);
 
-    const filtered = await agentA.get('/api/rules').query({ program_id: String(b.program.id) });
+    const filtered = await agentA.get('/api/rules').query({ program_id: String(b.program.public_id) });
     expect(filtered.status).toBe(200);
     expect(filtered.body).toEqual([]);
 
     const byStatus = await agentA.get('/api/rules').query({ status: 'in_review' });
     expect(byStatus.status).toBe(200);
-    expect(byStatus.body.map((r) => r.id)).toEqual([a.rule.id]);
+    expect(byStatus.body.map((r) => r.id)).toEqual([a.rule.public_id]);
   });
 
   it('GET /api/rules/:id shows only the organization\'s versions and reviews', async () => {
-    const res = await agentA.get(`/api/rules/${a.rule.id}`);
+    const res = await agentA.get(`/api/rules/${a.rule.public_id}`);
     expect(res.status).toBe(200);
     expect(res.body.versions.map((v) => v.change_notes)).toEqual(['ORG-A notes']);
     expect(res.body.reviews.map((r) => r.notes)).toEqual(['ORG-A review']);
@@ -305,52 +300,52 @@ describe('lists and summaries show only the session organization', () => {
 // that exists nowhere. Both must give the same answer and change nothing.
 const CROSS_ORG = {
   'GET /api/flagged-items/:id': {
-    request: () => agentA.get(`/api/flagged-items/${b.item.id}`),
+    request: () => agentA.get(`/api/flagged-items/${b.item.public_id}`),
     missing: () => agentA.get(`/api/flagged-items/${MISSING_ID}`),
   },
   'POST /api/flagged-items/:id/review': {
-    request: () => agentA.post(`/api/flagged-items/${b.item.id}/review`).send({ action: 'submitted', notes: 'x' }),
+    request: () => agentA.post(`/api/flagged-items/${b.item.public_id}/review`).send({ action: 'submitted', notes: 'x' }),
     missing: () => agentA.post(`/api/flagged-items/${MISSING_ID}/review`).send({ action: 'submitted', notes: 'x' }),
   },
   'POST /api/flagged-items/:id/notes': {
-    request: () => agentA.post(`/api/flagged-items/${b.item.id}/notes`).send({ note: 'x' }),
+    request: () => agentA.post(`/api/flagged-items/${b.item.public_id}/notes`).send({ note: 'x' }),
     missing: () => agentA.post(`/api/flagged-items/${MISSING_ID}/notes`).send({ note: 'x' }),
   },
   'PATCH /api/programs/:id': {
-    request: () => agentA.patch(`/api/programs/${b.program.id}`).send({ status: 'paused' }),
+    request: () => agentA.patch(`/api/programs/${b.program.public_id}`).send({ status: 'paused' }),
     missing: () => agentA.patch(`/api/programs/${MISSING_ID}`).send({ status: 'paused' }),
   },
   'POST /api/reports/generate/:flaggedItemId': {
-    request: () => agentA.post(`/api/reports/generate/${b.item.id}`).send({}),
+    request: () => agentA.post(`/api/reports/generate/${b.item.public_id}`).send({}),
     missing: () => agentA.post(`/api/reports/generate/${MISSING_ID}`).send({}),
   },
   'GET /api/rules/:id': {
-    request: () => agentA.get(`/api/rules/${b.rule.id}`),
+    request: () => agentA.get(`/api/rules/${b.rule.public_id}`),
     missing: () => agentA.get(`/api/rules/${MISSING_ID}`),
   },
   'PUT /api/rules/:id': {
-    request: () => agentA.put(`/api/rules/${b.rule.id}`).send({ name: 'renamed' }),
+    request: () => agentA.put(`/api/rules/${b.rule.public_id}`).send({ name: 'renamed' }),
     missing: () => agentA.put(`/api/rules/${MISSING_ID}`).send({ name: 'renamed' }),
   },
   'POST /api/rules/:id/preview': {
-    request: () => agentA.post(`/api/rules/${b.rule.id}/preview`).send({}),
+    request: () => agentA.post(`/api/rules/${b.rule.public_id}/preview`).send({}),
     missing: () => agentA.post(`/api/rules/${MISSING_ID}/preview`).send({}),
   },
   'POST /api/rules/:id/submit-for-review': {
-    request: () => agentA.post(`/api/rules/${b.rule.id}/submit-for-review`).send({}),
+    request: () => agentA.post(`/api/rules/${b.rule.public_id}/submit-for-review`).send({}),
     missing: () => agentA.post(`/api/rules/${MISSING_ID}/submit-for-review`).send({}),
   },
   'POST /api/rules/:id/review': {
-    request: () => ownerAgentA.post(`/api/rules/${b.rule.id}/review`).send({ action: 'approved' }),
+    request: () => ownerAgentA.post(`/api/rules/${b.rule.public_id}/review`).send({ action: 'approved' }),
     missing: () => ownerAgentA.post(`/api/rules/${MISSING_ID}/review`).send({ action: 'approved' }),
   },
   'POST /api/rules/:id/archive': {
-    request: () => agentA.post(`/api/rules/${b.rule.id}/archive`).send({}),
+    request: () => agentA.post(`/api/rules/${b.rule.public_id}/archive`).send({}),
     missing: () => agentA.post(`/api/rules/${MISSING_ID}/archive`).send({}),
   },
   // Creating a rule in B's program answers like a missing program (400).
   'POST /api/rules': {
-    request: () => agentA.post('/api/rules').send({ programId: b.program.id, name: 'R', sqlQuery: 'SELECT 1' }),
+    request: () => agentA.post('/api/rules').send({ programId: b.program.public_id, name: 'R', sqlQuery: 'SELECT 1' }),
     missing: () => agentA.post('/api/rules').send({ programId: MISSING_ID, name: 'R', sqlQuery: 'SELECT 1' }),
     status: 400,
   },
@@ -369,27 +364,6 @@ const COVERED_ELSEWHERE = {
   'GET /api/summary': 'summary test above',
   'GET /api/audit-log': 'audit log test above',
 };
-
-function registeredRoutes() {
-  const routes = [];
-  const add = (prefix, route) => {
-    for (const method of Object.keys(route.methods).filter((m) => m !== '_all')) {
-      routes.push(`${method.toUpperCase()} ${prefix}${route.path === '/' && prefix ? '' : route.path}`);
-    }
-  };
-  for (const layer of app._router.stack) {
-    if (layer.route) {
-      add('', layer.route);
-    } else if (layer.name === 'router') {
-      const entry = Object.entries(ROUTERS).find(([, router]) => router === layer.handle);
-      if (!entry) throw new Error('A router is mounted that this test does not know: add it to ROUTERS');
-      for (const sub of layer.handle.stack) {
-        if (sub.route) add(entry[0], sub.route);
-      }
-    }
-  }
-  return routes;
-}
 
 describe('another organization\'s ids answer exactly like missing ones', () => {
   it('every registered route has a cross-organization case', () => {
@@ -418,7 +392,8 @@ describe('another organization\'s ids answer exactly like missing ones', () => {
     const before = await snapshot();
     const res = await agentA.post('/api/programs').send({ name: 'NEW', fullName: 'New', organizationId: orgB.id });
     expect(res.status).toBe(201);
-    expect(res.body.organization_id).toBe(orgA.id);
+    const { rows } = await pool.query('SELECT organization_id FROM programs WHERE public_id = $1', [res.body.id]);
+    expect(rows).toEqual([{ organization_id: orgA.id }]);
     const after = await snapshot();
     expect(after.programs.filter((p) => p.organization_id === orgB.id)).toEqual(
       before.programs.filter((p) => p.organization_id === orgB.id)
@@ -427,7 +402,11 @@ describe('another organization\'s ids answer exactly like missing ones', () => {
 });
 
 describe('ids and filters are validated before any query', () => {
-  const badIds = ['abc', 'audit-log', '0', '-1', '1.5', '01', '1e3', ' 1', '2147483648', '99999999999'];
+  const uuid = '0b6f4c1e-8a7d-4f2b-9c3e-5d1a2b3c4d5e';
+  const badIds = [
+    'abc', 'audit-log', '0', '1', '-1', '2147483648', `{${uuid}}`, uuid.replace(/-/g, ''),
+    ` ${uuid}`, `${uuid}0`, uuid.slice(0, -1), `${uuid.slice(0, -1)}g`,
+  ];
 
   it.each(badIds)('a malformed id (%j) is a 404, like a missing id', async (id) => {
     const path = encodeURIComponent(id);
@@ -443,6 +422,30 @@ describe('ids and filters are validated before any query', () => {
     }
     const res = await agentA.get(`/api/flagged-items/${path}`);
     expect(res.body).toEqual(missing.body);
+  });
+
+  // The integer ids are internal now (D15). A's own item, program and rule
+  // answer 404 by their integer id, exactly like a missing one.
+  it('the organization\'s own integer ids are a 404', async () => {
+    const missing = await agentA.get(`/api/flagged-items/${MISSING_ID}`);
+    for (const res of [
+      await agentA.get(`/api/flagged-items/${a.item.id}`),
+      await agentA.post(`/api/flagged-items/${a.item.id}/notes`).send({ note: 'x' }),
+      await agentA.get(`/api/rules/${a.rule.id}`),
+      await agentA.patch(`/api/programs/${a.program.id}`).send({ status: 'paused' }),
+      await agentA.post(`/api/reports/generate/${a.item.id}`).send({}),
+    ]) {
+      expect(res.status).toBe(404);
+    }
+    expect((await agentA.get(`/api/flagged-items/${a.item.id}`)).body).toEqual(missing.body);
+    const rules = await agentA.get('/api/rules').query({ program_id: String(a.program.id) });
+    expect(rules.status).toBe(400);
+  });
+
+  it('an id in upper case names the same row', async () => {
+    const res = await agentA.get(`/api/flagged-items/${a.item.public_id.toUpperCase()}`);
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe(a.item.public_id);
   });
 
   it.each([
@@ -504,7 +507,7 @@ describe('ids and filters are validated before any query', () => {
       pageSize: String(MAX_PAGE_SIZE), page: '1', days: '15', minValue: '50.5', status: 'reviewed',
     });
     expect(res.status).toBe(200);
-    expect(res.body.items.map((i) => i.id)).toEqual([a.item.id]);
+    expect(res.body.items.map((i) => i.id)).toEqual([a.item.public_id]);
     expect(res.body.pageSize).toBe(MAX_PAGE_SIZE);
   });
 
@@ -519,6 +522,8 @@ describe('ids and filters are validated before any query', () => {
   it.each([
     [{ program_id: 'abc' }, /program_id/],
     [{ program_id: '0' }, /program_id/],
+    [{ program_id: '1' }, /program_id/],
+    [{ 'program_id[]': uuid }, /program_id/],
     [{ 'status[]': 'draft' }, /status/],
     [{ status: 'bogus' }, /status/],
   ])('GET /api/rules refuses %j with a 400', async (query, message) => {
@@ -576,31 +581,27 @@ describe('model functions', () => {
     const scopeA = scopeFor(orgA.id);
     const before = await snapshot();
 
-    expect(await MODELS.flaggedItem.updateStatus(scopeA, b.item.id, 'rejected')).toBeNull();
-    expect(await MODELS.program.updateSettings(scopeA, b.program.id, { status: 'paused' })).toBeNull();
-    expect(await MODELS.program.updateSettings(scopeA, b.program.id, {})).toBeNull();
-    expect(await MODELS.rule.update(scopeA, b.rule.id, { name: 'x' })).toBeNull();
-    expect(await MODELS.rule.setStatus(scopeA, b.rule.id, 'archived')).toBeNull();
-    expect(await MODELS.rule.activateVersion(scopeA, b.rule.id, 2)).toBeNull();
-    expect(await MODELS.rule.create(scopeA, { programId: b.program.id, name: 'x', sqlQuery: 'SELECT 1' })).toBeNull();
-    expect(await MODELS.ruleReview.create(scopeA, { ruleId: b.rule.id, reviewer: 'x', action: 'approved' })).toBeNull();
-    expect(await MODELS.reviewLog.create(scopeA, { flaggedItemId: b.item.id, reviewer: 'x', action: 'reviewed' })).toBeNull();
-    await expect(
-      MODELS.ruleVersion.create(scopeA, { ruleId: b.rule.id, version: 2, sqlQuery: 'SELECT 1' })
-    ).rejects.toThrow(/rule_versions_rule_same_org_fkey/);
-    await expect(
-      MODELS.internalNote.create(scopeA, { flaggedItemId: b.item.id, author: 'x', note: 'n' })
-    ).rejects.toThrow(/internal_notes_flagged_item_same_org_fkey/);
+    expect(await MODELS.flaggedItem.updateStatus(scopeA, b.item.public_id, 'rejected')).toBeNull();
+    expect(await MODELS.program.updateSettings(scopeA, b.program.public_id, { status: 'paused' })).toBeNull();
+    expect(await MODELS.program.updateSettings(scopeA, b.program.public_id, {})).toBeNull();
+    expect(await MODELS.rule.update(scopeA, b.rule.public_id, { name: 'x' })).toBeNull();
+    expect(await MODELS.rule.setStatus(scopeA, b.rule.public_id, 'archived')).toBeNull();
+    expect(await MODELS.rule.activateVersion(scopeA, b.rule.public_id, 2)).toBeNull();
+    expect(await MODELS.rule.create(scopeA, { programId: b.program.public_id, name: 'x', sqlQuery: 'SELECT 1' })).toBeNull();
+    expect(await MODELS.ruleReview.create(scopeA, { ruleId: b.rule.public_id, reviewer: 'x', action: 'approved' })).toBeNull();
+    expect(await MODELS.reviewLog.create(scopeA, { flaggedItemId: b.item.public_id, reviewer: 'x', action: 'reviewed' })).toBeNull();
+    expect(await MODELS.ruleVersion.create(scopeA, { ruleId: b.rule.public_id, version: 2, sqlQuery: 'SELECT 1' })).toBeNull();
+    expect(await MODELS.internalNote.create(scopeA, { flaggedItemId: b.item.public_id, author: 'x', note: 'n' })).toBeNull();
 
     expect(await snapshot()).toEqual(before);
   });
 
   it('reads by id return nothing for another organization\'s row', async () => {
     const scopeA = scopeFor(orgA.id);
-    expect(await MODELS.flaggedItem.getById(scopeA, b.item.id)).toBeNull();
-    expect(await MODELS.program.getById(scopeA, b.program.id)).toBeNull();
-    expect(await MODELS.rule.getById(scopeA, b.rule.id)).toBeNull();
-    expect(await MODELS.ruleVersion.getByRuleId(scopeA, b.rule.id)).toEqual([]);
-    expect(await MODELS.ruleReview.getByRuleId(scopeA, b.rule.id)).toEqual([]);
+    expect(await MODELS.flaggedItem.getById(scopeA, b.item.public_id)).toBeNull();
+    expect(await MODELS.program.getById(scopeA, b.program.public_id)).toBeNull();
+    expect(await MODELS.rule.getById(scopeA, b.rule.public_id)).toBeNull();
+    expect(await MODELS.ruleVersion.getByRuleId(scopeA, b.rule.public_id)).toEqual([]);
+    expect(await MODELS.ruleReview.getByRuleId(scopeA, b.rule.public_id)).toEqual([]);
   });
 });
